@@ -1,4 +1,4 @@
-"""Add six obstacle pseudo-labels to an existing YOLO dataset without replacing its labels."""
+"""Use local detection weights to produce six obstacle classes with fixed 46-class IDs."""
 from __future__ import annotations
 
 import argparse
@@ -99,16 +99,19 @@ def generate(args, model):
     if source['names'] != names:
         raise ValueError('Input names/IDs must exactly match configs/coco_sentry46.yaml (46 classes)')
     mapping = class_mapping(model, names)
+    label_mode = getattr(args, 'label_mode', 'replace')
+    if label_mode not in ('append', 'replace'):
+        raise ValueError('label_mode must be append or replace')
     output = args.output.expanduser().resolve()
     if any(output == root or output in root.parents or root in output.parents
            for root in (source['root'], source['yaml'].parent)):
         raise ValueError('Output must be outside the input dataset')
     with args.weights.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    state = {'version': 1, 'source_yaml': str(source['yaml']), 'weights_sha256': digest,
+    state = {'version': 2, 'source_yaml': str(source['yaml']), 'weights_sha256': digest,
              'names': names, 'mapping': mapping, 'imgsz': args.imgsz, 'conf': args.conf,
              'iou': args.iou, 'duplicate_iou': args.duplicate_iou, 'max_det': args.max_det,
-             'device': args.device, 'batch': args.batch}
+             'device': args.device, 'batch': args.batch, 'label_mode': label_mode}
     state = json.loads(json.dumps(state))
     state_path = output/'pseudo_state.json'
     if output.exists() and any(output.iterdir()):
@@ -130,7 +133,8 @@ def generate(args, model):
     atomic_text(marker, 'Obstacle pseudo-label generation incomplete; rerun the same command.\n')
     stats = {split: {'images': 0, 'images_with_added_obstacles': 0, 'new_obstacle_images': 0,
                      'negative_images': 0, 'duplicates_skipped': 0, 'original_boxes': Counter(),
-                     'added_boxes': Counter(), 'class_images': Counter()} for split in SPLITS}
+                     'retained_original_boxes': Counter(), 'added_boxes': Counter(),
+                     'class_images': Counter()} for split in SPLITS}
     manifests = {split: [] for split in SPLITS}
     issues, counters = [], Counter()
     obstacle_ids = set(mapping.values())
@@ -139,7 +143,9 @@ def generate(args, model):
 
     def emit(record, predictions):
         split, image, raw, counts, signature = record
-        content, added, duplicates = append_predictions(raw, predictions, args.duplicate_iou)
+        retained = counts if label_mode == 'append' else Counter()
+        content, added, duplicates = append_predictions(raw if label_mode == 'append' else b'',
+                                                        predictions, args.duplicate_iou)
         token = hashlib.sha256(str(image).encode()).hexdigest()
         filename = token+image.suffix.lower()
         target = output/'images'/split/filename
@@ -159,7 +165,7 @@ def generate(args, model):
             db.execute('INSERT OR REPLACE INTO predictions VALUES (?,?,?)',
                        (str(image), signature, json.dumps(predictions)))
         added_counts = Counter(row[0] for row in added)
-        total = counts+added_counts
+        total = retained+added_counts
         row = stats[split]
         row['images'] += 1
         row['images_with_added_obstacles'] += bool(added)
@@ -167,6 +173,7 @@ def generate(args, model):
         row['negative_images'] += not bool(total)
         row['duplicates_skipped'] += duplicates
         row['original_boxes'].update(counts)
+        row['retained_original_boxes'].update(retained)
         row['added_boxes'].update(added_counts)
         row['class_images'].update(total.keys())
         manifests[split].append(f'./images/{split}/{filename}\n')
@@ -231,25 +238,32 @@ def generate(args, model):
         if stats[split]['images']:
             config[split] = f'{split}.txt'
     report = {'settings': state, 'source_images': len(records), 'splits': stats,
-              'attempt': counters, 'issues': issues, 'annotation_type': 'original labels + obstacle pseudo-labels'}
+              'attempt': counters, 'issues': issues,
+              'annotation_type': 'obstacle pseudo-labels only' if label_mode == 'replace'
+              else 'original labels + obstacle pseudo-labels'}
     atomic_text(output/'report.json', json.dumps(report, ensure_ascii=False, indent=2)+'\n')
-    lines = ['# 障碍物补充伪标注报告', '',
+    mode_note = ('输出标签仅含六类障碍物预测；源标签不改动，输出不保留任何原框。'
+                 if label_mode == 'replace' else '保留全部原框，只追加六类障碍物预测。')
+    lines = ['# 障碍物伪标注报告', '',
              f'输出 {sum(row["images"] for row in stats.values()):,} 张图片；标签表固定46类。',
-             '', '只追加 manhole/guard_rail/traffic_cone/fire_hydrant/traffic_barrel/pothole；全部原始框保留。',
-             '新增框为模型预测，不是人工确认标注；未检出不代表图中没有障碍物。', '',
-             '| 划分 | 图片 | 有新增框的图片 | 新增障碍物图片（原无障碍物框） | 原框 | 新增框 | 去重框 | 最终空标签图片 |',
-             '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+             '', mode_note,
+             '模型仅提取 manhole/guard_rail/traffic_cone/fire_hydrant/traffic_barrel/pothole。',
+             '预测框不是人工确认标注；未检出不代表图中没有障碍物。无预测图片保留为空标签。', '',
+             '| 划分 | 图片 | 有预测框的图片 | 新增障碍物图片（原无障碍物框） | 源框 | 保留原框 | 伪框 | 去重框 | 最终空标签图片 |',
+             '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
     for split, row in stats.items():
         lines.append(f'| {split} | {row["images"]:,} | {row["images_with_added_obstacles"]:,} | '
                      f'{row["new_obstacle_images"]:,} | {sum(row["original_boxes"].values()):,} | '
+                     f'{sum(row["retained_original_boxes"].values()):,} | '
                      f'{sum(row["added_boxes"].values()):,} | {row["duplicates_skipped"]:,} | {row["negative_images"]:,} |')
-    lines += ['', '| ID | 类别 | train 图片 | val 图片 | test 图片 | 原框 | 新增伪框 | 最终框 |',
-              '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
+    lines += ['', '| ID | 类别 | train 图片 | val 图片 | test 图片 | 源框 | 保留原框 | 新增伪框 | 最终框 |',
+              '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
     for cid, name in names.items():
         before = sum(row['original_boxes'][cid] for row in stats.values())
+        retained = sum(row['retained_original_boxes'][cid] for row in stats.values())
         added = sum(row['added_boxes'][cid] for row in stats.values())
         images = ' | '.join(f'{stats[split]["class_images"][cid]:,}' for split in SPLITS)
-        lines.append(f'| {cid} | {name} | {images} | {before:,} | {added:,} | {before+added:,} |')
+        lines.append(f'| {cid} | {name} | {images} | {before:,} | {retained:,} | {added:,} | {retained+added:,} |')
     lines += ['', f'跳过异常图片 {len(issues):,} 张，完整错误列表见 report.json。',
               '逐图预测缓存见 predictions.sqlite；中断后重跑同一命令，已完成且输入未变化的图片复用预测。',
               '图片硬链接，原始标签不修改，沿用输入划分。']
@@ -263,8 +277,10 @@ def generate(args, model):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True, help='Dataset root or data.yaml')
-    parser.add_argument('--weights', type=Path, required=True, help='Local trusted obstacle checkpoint')
+    parser.add_argument('--weights', type=Path, required=True, help='Local trusted checkpoint (six-class or full 46-class model)')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--label-mode', choices=['replace', 'append'], default='replace',
+                        help='replace: output only obstacle predictions (default); append: retain originals and add obstacles')
     parser.add_argument('--conf', type=float, default=.5)
     parser.add_argument('--iou', type=float, default=.7, help='NMS IoU')
     parser.add_argument('--duplicate-iou', type=float, default=.5, help='Same-class IoU for ignoring duplicate additions')

@@ -51,10 +51,47 @@ def setup(root):
     weights = root/'local.pt'
     weights.write_bytes(b'local fake checkpoint for pipeline tests')
     return argparse.Namespace(data=source, output=root/'output', weights=weights, conf=.5, iou=.7,
-                              duplicate_iou=.5, imgsz=640, batch=1, max_det=300, device='cpu')
+                              duplicate_iou=.5, imgsz=640, batch=1, max_det=300, device='cpu', label_mode='append')
 
 
 class ObstacleTests(unittest.TestCase):
+    def test_default_replacement_keeps_only_obstacle_predictions_from_full_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = setup(Path(tmp))
+            del args.label_mode  # Exercise the new default when used as a library.
+            before = (args.data/'labels/train/0.txt').read_bytes()
+            report = generate(args, Model())
+            for path in (args.output/'labels').rglob('*.txt'):
+                rows = path.read_text().splitlines()
+                self.assertEqual({int(row.split()[0]) for row in rows}, {4, 9})
+                self.assertEqual(len(rows), 2)
+            self.assertEqual(report['settings']['label_mode'], 'replace')
+            self.assertEqual(report['splits']['train']['added_boxes'], {4:2, 9:2})
+            self.assertFalse(any(report['splits']['train']['retained_original_boxes'].values()))
+            self.assertEqual(report['splits']['train']['class_images'][0], 0)
+            self.assertEqual((args.data/'labels/train/0.txt').read_bytes(), before)
+            self.assertEqual(yaml.safe_load((args.output/'data.yaml').read_text())['names'], fixed_names())
+            cached = Model()
+            generate(args, cached)
+            self.assertEqual(cached.calls, 0)
+            args.label_mode = 'append'
+            with self.assertRaisesRegex(ValueError, 'different settings'):
+                generate(args, Model())
+
+    def test_replacement_empty_predictions_does_not_fall_back_to_original_labels(self):
+        class Empty(Model):
+            def predict(self, source, **kwargs):
+                self.calls += 1
+                return [SimpleNamespace(path=path, boxes=[]) for path in source]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = setup(Path(tmp))
+            args.label_mode = 'replace'
+            report = generate(args, Empty())
+            self.assertTrue(all(path.read_bytes() == b'' for path in (args.output/'labels').rglob('*.txt')))
+            self.assertEqual(report['splits']['train']['negative_images'], 2)
+            self.assertEqual(report['splits']['val']['negative_images'], 1)
+
     def test_failed_batch_falls_back_to_individual_images_and_retries_only_failures(self):
         class Failing(Model):
             def predict(self, source, **kwargs):
