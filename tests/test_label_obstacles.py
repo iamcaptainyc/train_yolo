@@ -1,6 +1,8 @@
 import argparse
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -55,10 +57,10 @@ def setup(root):
 
 
 class ObstacleTests(unittest.TestCase):
-    def test_default_replacement_keeps_only_obstacle_predictions_from_full_model(self):
+    def test_explicit_replacement_keeps_only_obstacle_predictions_from_full_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = setup(Path(tmp))
-            del args.label_mode  # Exercise the new default when used as a library.
+            args.label_mode = 'replace'
             before = (args.data/'labels/train/0.txt').read_bytes()
             report = generate(args, Model())
             for path in (args.output/'labels').rglob('*.txt'):
@@ -77,6 +79,61 @@ class ObstacleTests(unittest.TestCase):
             args.label_mode = 'append'
             with self.assertRaisesRegex(ValueError, 'different settings'):
                 generate(args, Model())
+
+    def test_default_preserves_all_original_boxes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = setup(Path(tmp))
+            del args.label_mode
+            original = (args.data/'labels/train/0.txt').read_bytes()
+            report = generate(args, Model())
+            self.assertEqual(report['settings']['label_mode'], 'append')
+            for label in (args.output/'labels/train').glob('*.txt'):
+                self.assertTrue(label.read_bytes().startswith(original+b'\n'))
+            self.assertEqual(report['splits']['train']['retained_original_boxes'][0], 2)
+            self.assertEqual(report['splits']['train']['added_boxes'], {9:2})
+
+    def test_restore_cli_recovers_people_and_animals_without_weights_or_inference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = setup(Path(tmp))
+            args.label_mode = 'replace'
+            generate(args, Model())
+            args.weights.unlink()  # Recovery must not require a model or checkpoint.
+            originals = {str(p): (p.read_bytes(), p.stat().st_mtime_ns)
+                         for p in (args.data/'labels').rglob('*.txt')}
+            images = {str(p): p.stat().st_ino for p in (args.output/'images').rglob('*.jpg')}
+            script = Path(__file__).resolve().parents[1]/'label_obstacles.py'
+            command = [sys.executable, '-X', 'utf8', str(script), '--restore-originals', '--output', str(args.output)]
+            for _ in range(2):
+                result = subprocess.run(command, capture_output=True, encoding='utf-8')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads((args.output/'report.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['settings']['label_mode'], 'append')
+                self.assertEqual(report['attempt'], {'cached_images':3})
+                for label in (args.output/'labels').rglob('*.txt'):
+                    lines = label.read_text().splitlines()
+                    self.assertEqual([int(row.split()[0]) for row in lines], [0, 33, 4, 9])
+                    self.assertTrue(label.read_bytes().startswith(next(iter(originals.values()))[0]+b'\n'))
+                self.assertEqual(report['splits']['train']['retained_original_boxes']['0'], 2)
+                self.assertEqual(report['splits']['train']['added_boxes'], {'9':2})
+            self.assertEqual({str(p): p.stat().st_ino for p in (args.output/'images').rglob('*.jpg')}, images)
+            for name, expected in originals.items():
+                path = Path(name)
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), expected)
+
+    def test_restore_rejects_changed_source_before_altering_any_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = setup(Path(tmp))
+            args.label_mode = 'replace'
+            generate(args, Model())
+            old_labels = {str(p): p.read_bytes() for p in (args.output/'labels').rglob('*.txt')}
+            old_state = (args.output/'pseudo_state.json').read_bytes()
+            source = args.data/'labels/train/1.txt'
+            source.write_bytes(source.read_bytes()+b'\n0 0.7 0.7 0.1 0.1\n')
+            args.restore_originals = True
+            with self.assertRaisesRegex(ValueError, 'cannot safely reuse'):
+                generate(args, None)
+            self.assertEqual((args.output/'pseudo_state.json').read_bytes(), old_state)
+            self.assertEqual({str(p): p.read_bytes() for p in (args.output/'labels').rglob('*.txt')}, old_labels)
 
     def test_replacement_empty_predictions_does_not_fall_back_to_original_labels(self):
         class Empty(Model):

@@ -94,28 +94,46 @@ def append_predictions(raw, predictions, duplicate_iou):
 
 
 def generate(args, model):
+    restore = getattr(args, 'restore_originals', False)
+    output = args.output.expanduser().resolve()
+    state_path = output/'pseudo_state.json'
+    previous = None
+    if restore:
+        previous = json.loads(state_path.read_text(encoding='utf-8'))
+        if previous.get('version') not in (1, 2) or previous.get('names') != {str(k): v for k, v in fixed_names().items()}:
+            raise ValueError('Unrecognized cached settings or class names')
+        if Path(previous['source_yaml']).resolve() != Path(args.data).resolve():
+            # Also accept the original dataset directory as --data.
+            if load_dataset(args.data)['yaml'] != Path(previous['source_yaml']).resolve():
+                raise ValueError('Restore source must be the original source saved in pseudo_state.json')
+        for key in ('imgsz', 'conf', 'iou', 'duplicate_iou', 'max_det', 'device', 'batch'):
+            setattr(args, key, previous[key])
     source = load_dataset(args.data)
     names = fixed_names()
     if source['names'] != names:
         raise ValueError('Input names/IDs must exactly match configs/coco_sentry46.yaml (46 classes)')
-    mapping = class_mapping(model, names)
-    label_mode = getattr(args, 'label_mode', 'replace')
+    mapping = ({int(cid): target for cid, target in previous['mapping'].items()} if restore
+               else class_mapping(model, names))
+    if set(mapping.values()) != {cid for cid, name in names.items() if name in OBSTACLES}:
+        raise ValueError('Cached class mapping must cover exactly the six obstacle classes')
+    label_mode = 'append' if restore else getattr(args, 'label_mode', 'append')
     if label_mode not in ('append', 'replace'):
         raise ValueError('label_mode must be append or replace')
-    output = args.output.expanduser().resolve()
     if any(output == root or output in root.parents or root in output.parents
            for root in (source['root'], source['yaml'].parent)):
         raise ValueError('Output must be outside the input dataset')
-    with args.weights.open('rb') as stream:
-        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if restore:
+        digest = previous['weights_sha256']
+    else:
+        with args.weights.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     state = {'version': 2, 'source_yaml': str(source['yaml']), 'weights_sha256': digest,
              'names': names, 'mapping': mapping, 'imgsz': args.imgsz, 'conf': args.conf,
              'iou': args.iou, 'duplicate_iou': args.duplicate_iou, 'max_det': args.max_det,
              'device': args.device, 'batch': args.batch, 'label_mode': label_mode}
     state = json.loads(json.dumps(state))
-    state_path = output/'pseudo_state.json'
     if output.exists() and any(output.iterdir()):
-        if not state_path.is_file() or json.loads(state_path.read_text(encoding='utf-8')) != state:
+        if not state_path.is_file() or (not restore and json.loads(state_path.read_text(encoding='utf-8')) != state):
             raise ValueError('Output exists with different settings; use a new output directory')
     records = []
     for split in SPLITS:
@@ -127,6 +145,37 @@ def generate(args, model):
             records.append((split, image))
     if not records:
         raise ValueError('No input images')
+    repair_records, repair_issues = {}, []
+    if restore:
+        # Check all cached source identities before changing any output label.
+        # This reads text labels and file metadata only, never decodes images.
+        cache_path = output/'predictions.sqlite'
+        with sqlite3.connect(cache_path.as_uri()+'?mode=ro', uri=True) as cached_db:
+            for split, image in tqdm(records, desc='Check restore inputs', unit='img'):
+                cached = cached_db.execute('SELECT signature,rows FROM predictions WHERE image=?', (str(image),)).fetchone()
+                if cached is None:
+                    token = hashlib.sha256(str(image).encode()).hexdigest()
+                    if (output/'images'/split/(token+image.suffix.lower())).exists():
+                        raise ValueError(f'Missing prediction cache for an exported image: {image}')
+                    repair_issues.append({'split': split, 'image': str(image),
+                                          'error': 'No cached prediction; no inference performed during restore'})
+                    continue
+                raw, counts = validate_label(label_for(image), source)
+                stat = image.stat()
+                signature = hashlib.sha256(raw+str((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)).encode()).hexdigest()
+                if signature != cached[0]:
+                    raise ValueError(f'Original image or labels changed; cannot safely reuse cached prediction: {image}')
+                predictions = json.loads(cached[1])
+                for row in predictions:
+                    if (not isinstance(row, list) or len(row) != 6 or type(row[0]) is not int or row[0] not in mapping.values()
+                            or not all(math.isfinite(v) for v in row)
+                            or min(row[3:5]) <= 0 or not 0 <= row[5] <= 1
+                            or min(row[1]-row[3]/2, row[2]-row[4]/2) < -1e-6
+                            or max(row[1]+row[3]/2, row[2]+row[4]/2) > 1+1e-6):
+                        raise ValueError(f'Invalid cached obstacle box: {image}')
+                repair_records[(split, str(image))] = (raw, counts, signature, predictions)
+        if not repair_records:
+            raise ValueError('No cached predictions to restore')
     output.mkdir(parents=True, exist_ok=True)
     atomic_text(state_path, json.dumps(state, ensure_ascii=False, indent=2))
     marker = output/'INCOMPLETE.txt'
@@ -136,7 +185,7 @@ def generate(args, model):
                      'retained_original_boxes': Counter(), 'added_boxes': Counter(),
                      'class_images': Counter()} for split in SPLITS}
     manifests = {split: [] for split in SPLITS}
-    issues, counters = [], Counter()
+    issues, counters = repair_issues, Counter()
     obstacle_ids = set(mapping.values())
     db = sqlite3.connect(output/'predictions.sqlite')
     db.execute('CREATE TABLE IF NOT EXISTS predictions (image TEXT PRIMARY KEY, signature TEXT, rows TEXT)')
@@ -206,6 +255,13 @@ def generate(args, model):
     try:
         pending = []
         for split, image in tqdm(records, desc='Add obstacle labels', unit='img'):
+            if restore:
+                prepared = repair_records.get((split, str(image)))
+                if prepared is not None:
+                    raw, counts, signature, predictions = prepared
+                    emit((split, image, raw, counts, signature), predictions)
+                    counters['cached_images'] += 1
+                continue
             # Source label faults stop the run; they must not be silently dropped.
             raw, counts = validate_label(label_for(image), source)
             stat = image.stat()
@@ -248,7 +304,7 @@ def generate(args, model):
              f'输出 {sum(row["images"] for row in stats.values()):,} 张图片；标签表固定46类。',
              '', mode_note,
              '模型仅提取 manhole/guard_rail/traffic_cone/fire_hydrant/traffic_barrel/pothole。',
-             '预测框不是人工确认标注；未检出不代表图中没有障碍物。无预测图片保留为空标签。', '',
+             '预测框不是人工确认标注；未检出不代表图中没有障碍物。追加模式在未检出时仍保留全部原框。', '',
              '| 划分 | 图片 | 有预测框的图片 | 新增障碍物图片（原无障碍物框） | 源框 | 保留原框 | 伪框 | 去重框 | 最终空标签图片 |',
              '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
     for split, row in stats.items():
@@ -276,11 +332,13 @@ def generate(args, model):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data', type=Path, required=True, help='Dataset root or data.yaml')
-    parser.add_argument('--weights', type=Path, required=True, help='Local trusted checkpoint (six-class or full 46-class model)')
+    parser.add_argument('--data', type=Path, help='Original dataset root or data.yaml')
+    parser.add_argument('--weights', type=Path, help='Local trusted checkpoint (six-class or full 46-class model)')
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--label-mode', choices=['replace', 'append'], default='replace',
-                        help='replace: output only obstacle predictions (default); append: retain originals and add obstacles')
+    parser.add_argument('--label-mode', choices=['replace', 'append'], default='append',
+                        help='append: retain originals and add only obstacle predictions (default); replace: explicitly discard original labels')
+    parser.add_argument('--restore-originals', action='store_true',
+                        help='Restore original boxes in an existing output using its cached predictions; no model/weights needed')
     parser.add_argument('--conf', type=float, default=.5)
     parser.add_argument('--iou', type=float, default=.7, help='NMS IoU')
     parser.add_argument('--duplicate-iou', type=float, default=.5, help='Same-class IoU for ignoring duplicate additions')
@@ -290,6 +348,17 @@ def main():
     parser.add_argument('--max-det', type=int, default=300)
     args = parser.parse_args()
     try:
+        if args.restore_originals:
+            if args.label_mode != 'append':
+                raise ValueError('--restore-originals requires append mode')
+            if args.data is None:
+                saved = json.loads((args.output/'pseudo_state.json').read_text(encoding='utf-8'))
+                args.data = Path(saved['source_yaml'])
+            with FileLock(str(args.output)+'.lock', timeout=0):
+                generate(args, None)
+            return
+        if args.data is None or args.weights is None:
+            parser.error('--data and --weights are required unless --restore-originals is used')
         if not args.weights.is_file():
             raise ValueError(f'Local weights do not exist: {args.weights}')
         if any(not 0 < value <= 1 for value in (args.conf, args.iou, args.duplicate_iou)) or min(args.imgsz, args.batch, args.max_det) < 1:
