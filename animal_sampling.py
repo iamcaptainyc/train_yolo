@@ -218,7 +218,7 @@ def hierarchy_counts(records):
     return counts
 
 
-def choose(records, maximum, negative_fraction, seed, source_first=True):
+def choose(records, maximum, negative_fraction, seed, source_first=True, class_limits=None):
     if maximum<1 or not 0<=negative_fraction<1:
         raise ValueError('Invalid image budget/negative fraction')
     rng = random.Random(seed)
@@ -245,6 +245,8 @@ def choose(records, maximum, negative_fraction, seed, source_first=True):
             groups.append(deque(deque(values) for values in part))
         queues[path] = groups
     selected,counts = set(),Counter()
+    rejected, class_counts = set(), Counter()
+    class_limits = class_limits or {}
     active = {p:set(v) for p,v in children.items()}
 
     def pop(path):
@@ -252,7 +254,7 @@ def choose(records, maximum, negative_fraction, seed, source_first=True):
             for groups in queues[path]:
                 while groups:
                     values = groups.popleft()
-                    while values and values[0] in selected: values.popleft()
+                    while values and (values[0] in selected or values[0] in rejected): values.popleft()
                     if values:
                         value = values.popleft()
                         if values: groups.append(values)
@@ -278,7 +280,12 @@ def choose(records, maximum, negative_fraction, seed, source_first=True):
     while len(selected)<maximum-negative_budget:
         i = pop(())
         if i is None: break
+        classes = {name for name, _ in records[i]['rows']}
+        if any(class_counts[name] >= limit for name, limit in class_limits.items() if name in classes):
+            rejected.add(i)
+            continue
         selected.add(i)
+        class_counts.update(classes)
         paths = [((p[0],f'@source_{records[i]["priority"]:08d}',*p[1:]) if source_first else p)
                  for p in records[i]['paths']]
         prefixes = {p[:n] for p in paths for n in range(1,len(p)+1)}
@@ -289,16 +296,29 @@ def choose(records, maximum, negative_fraction, seed, source_first=True):
 
 
 def plan(index,catalog,policy,maximum):
+    limits = policy.get('class_max_images', {})
+    if (not isinstance(limits, dict) or any(not isinstance(name, str) or name not in policy['groups']
+            or type(value) is not int or value < 0 for name, value in limits.items())):
+        raise ValueError('class_max_images must map known output class names to nonnegative integers')
     strategy = policy.get('sampling_priority','source_first')
     if strategy not in ('source_first','hierarchy_first'):
         raise ValueError('sampling_priority must be source_first or hierarchy_first')
     records,excluded,errors,sources,area_counts = pool(index,catalog,policy)
     if maximum is None:
         strategy = 'all'
-        chosen = records
-        available = counts = hierarchy_counts(chosen)
+        available = hierarchy_counts(records)
+        if limits:
+            chosen = []
+            if records:
+                chosen, _, _ = choose(records, len(records), 0, policy.get('seed',42),
+                                      policy.get('sampling_priority','source_first')=='source_first', limits)
+            chosen_ids = {r['index_id'] for r in chosen}
+            chosen = [r for r in records if not r['rows'] or r['index_id'] in chosen_ids]
+        else:
+            chosen = records
+        counts = hierarchy_counts(chosen)
     else:
-        chosen,available,counts = choose(records,maximum,policy.get('negative_fraction',.05),policy.get('seed',42),strategy=='source_first')
+        chosen,available,counts = choose(records,maximum,policy.get('negative_fraction',.05),policy.get('seed',42),strategy=='source_first', limits)
     details = [{'path':list(p[:-1] if p[-1]=='@self' else p),
                 'source_bucket':p[-1]=='@self','available_images':n,'selected_images':counts[p]}
                for p,n in sorted(available.items())]
@@ -323,6 +343,7 @@ def plan(index,catalog,policy,maximum):
     finally:
         db.close()
     return chosen,{'maximum_images':maximum,'selected_images':len(chosen),'hierarchy_sampling':details,
+        'class_max_images':limits,
         'requested_groups':list(policy['groups']),
         'allowed_sources':policy.get('allowed_sources'),
         'source_members':policy.get('source_members'),
@@ -549,6 +570,13 @@ def write_preview(report,path):
     preview_title = '# 动物数据集全量合并预览' if report.get('sampling_priority')=='all' else '# 动物数据集抽样预览'
     lines = ['# 动物数据集统计' if final else preview_title, '',
              f'类别数：**{sum(any(v.values()) for v in report["split"]["class_image_counts"].values()) if final else len(selected)}**；图片总数：**{report["selected_images"]:,}** 张。', '']
+    if report.get('class_max_images'):
+        lines += ['## 指定类别图片上限', '', '按 train/val/test 合计的含该类图片数计；整图选取，不删除同图其他框。', '',
+                  '| 类别 | 上限 | 实际选取 |', '| --- | ---: | ---: |']
+        for name, limit in sorted(report['class_max_images'].items()):
+            actual = sum(report['split']['class_image_counts'].get(name, {}).values()) if final else selected.get(name, 0)
+            lines.append(f'| {name} | {limit} | {actual} |')
+        lines.append('')
     if (ratio := report.get('min_box_area')) is not None:
         if area_classes := report.get('min_box_area_classes'):
             labels = '、'.join(f'`{name}`' for name in area_classes)

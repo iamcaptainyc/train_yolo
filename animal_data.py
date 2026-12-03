@@ -27,6 +27,16 @@ def area_ratio(value):
     return float(parse_area_ratio(value))
 
 
+def parse_class_limits(specs):
+    limits = {}
+    for spec in specs:
+        name, separator, value = spec.partition('=')
+        if not separator or not name or not value.isdecimal() or name in limits:
+            raise ValueError(f'Invalid/duplicate --class-max-images {spec!r}; use dog=5000')
+        limits[name] = int(value)
+    return limits
+
+
 def read(path):
     return yaml.safe_load(Path(path).read_text(encoding='utf-8-sig'))
 
@@ -93,6 +103,8 @@ def main():
                             help='Limit and sample images (default: no limit)')
         budget.add_argument('--all-images',dest='max_images',action='store_const',const=None,
                             help='Explicitly use the default of all eligible images')
+        parser.add_argument('--class-max-images', action='extend', nargs='+', metavar='CLASS=N',
+                            help='Hard image limits per output class across all splits, e.g. dog=5000; 0 excludes the class')
         parser.add_argument('--source-first',action=argparse.BooleanOptionalAction,default=None,
                             help='With --max-images, prioritize sources within each class or use --no-source-first for fine-class balance')
         parser.add_argument('--lila-min-area', '--lila-ratio', '--lila_ratio',
@@ -132,6 +144,9 @@ def main():
             policy.update(source_config)
         if args.only_sources is not None:
             policy['allowed_sources'] = args.only_sources
+        if args.class_max_images is not None:
+            policy['class_max_images'] = {**policy.get('class_max_images', {}),
+                                         **parse_class_limits(args.class_max_images)}
         if args.source_first is not None:
             policy['sampling_priority'] = 'source_first' if args.source_first else 'hierarchy_first'
         if args.min_box_area_classes is not None:

@@ -123,7 +123,23 @@ python animal_data.py sample \
 
 输出必须为新目录。图片硬链接并平铺到 `images/train`、`images/val`、`images/test`，标签对应平铺。默认 ID 从 0 开始，`--class-id-start 27` 可预留 0～26。显式使用 `--max-images` 时，负样本默认目标为额度的 5%，并计入总上限。报告显示实际入选数量和类别。
 
-### 按类别全量合并
+### 限制 dog 等指定类别的图片数
+
+```bash
+python animal_data.py sample \
+  --index datasets/animal_index.sqlite --policy configs/camping19.yaml \
+  --source-config configs/sources_hires.yaml \
+  --lila-ratio 0 --class-max-images dog=5000 \
+  --output yolo_datasets/animals_dog_max5000
+```
+
+`dog=5000` 是示例，替换成你需要的上限。按 train/val/test 合计、包含该输出类别的独立入选图片数计；一图多个 dog 框仍计1张。未指定类别不设额外上限。默认全量模式会保留其他不受限的合格图片及原有负样本；同时传 `--max-images` 时仍遵守总上限，并尽可能用其他可选图片填充额度。
+
+可写 `--class-max-images dog=5000 cat=3000`，也支持重复参数。类别名称使用主 policy 的输出名称，YAML 中也可设置 `class_max_images: {dog: 5000}`，命令行同名项优先。0 表示排除所有含该类的图片；拼写错误、负数和非整数会报错。
+
+严格按整图筛选，不通过删除框凑数量：dog 额度用完后，后续含 dog 的混合图片也不再入选，因此同图其他类别的图片数可能连带减少。其余来源优先级、细分类别均衡、面积门槛和分组划分规则保留。`preview` 支持相同参数；REPORT.md/report.json 记录上限和实际入选数，图片修复丢弃坏图后数量可能少于上限。
+
+### 按类别全量合并（不限指定类别时）
 
 `sample` 和 `preview` 默认使用全部符合条件的图片，包括已确认的负样本。只有显式传入 `--max-images` 才启用数量上限和配额抽样。类别映射、来源筛选、LILA 框面积门槛和已知重复图处理仍适用。图片分为 `train/val/test`，默认约 8:1:1。
 

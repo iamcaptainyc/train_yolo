@@ -36,6 +36,73 @@ def catalog():
 
 
 class AnimalDataTests(unittest.TestCase):
+    def test_per_class_image_cap_full_and_budgeted_sampling_preserves_whole_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = fixture(root/'source', ['dog', 'cat'], [10,8], empty_images_are_negative=True)
+            annotation = Path(spec['annotations'][0])
+            data = json.loads(annotation.read_text())
+            data['annotations'] = [row for row in data['annotations'] if row['image_id'] != 17]
+            data['annotations'] += [
+                {'id':100, 'image_id':0, 'category_id':0, 'bbox':[20,30,10,10]},
+                {'id':101, 'image_id':1, 'category_id':1, 'bbox':[20,30,10,10]},
+            ]
+            annotation.write_text(json.dumps(data))
+            index = root/'index.sqlite'
+            build(index, [spec])
+            cat = {'nodes':{'dog':{}, 'cat':{}}, 'source_names':{}}
+            policy = {'groups':{'dog':{'members':['dog']}, 'cat':{'members':['cat']}},
+                      'class_max_images':{'dog':3}, 'negative_fraction':0, 'seed':42}
+            chosen, report, _ = plan(index, cat, policy, None)
+            self.assertEqual(sum(any(n == 'dog' for n,_ in r['rows']) for r in chosen), 3)
+            self.assertEqual(sum(not r['rows'] for r in chosen), 1)
+            self.assertTrue(set(str(i) for i in range(10,17)) <= {r['relative'] for r in chosen})
+            for record in chosen:
+                if record['relative'] == '0': self.assertEqual(len(record['rows']), 2)
+                if record['relative'] == '1': self.assertEqual({n for n,_ in record['rows']}, {'dog','cat'})
+            again, _, _ = plan(index, cat, policy, None)
+            self.assertEqual([r['index_id'] for r in chosen], [r['index_id'] for r in again])
+            self.assertEqual(report['class_max_images'], {'dog':3})
+            budgeted, _, _ = plan(index, cat, {**policy, 'class_max_images':{'dog':2}}, 8)
+            self.assertEqual(len(budgeted), 8)  # The dog cap does not waste the remaining budget.
+            self.assertLessEqual(sum(any(n == 'dog' for n,_ in r['rows']) for r in budgeted), 2)
+            none, _, _ = plan(index, cat, {**policy, 'class_max_images':{'dog':0}}, None)
+            self.assertTrue(all(all(n != 'dog' for n,_ in r['rows']) for r in none))
+            self.assertEqual(len(none), 8)
+            for limits in ({'typo':2}, {'dog':-1}, {'dog':True}, {'dog':1.5}):
+                with self.assertRaisesRegex(ValueError, 'class_max_images'):
+                    plan(index, cat, {**policy, 'class_max_images':limits}, None)
+
+    def test_class_cap_cli_preview_export_and_report_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = fixture(root/'source', ['dog','cat'], [12,12])
+            index = root/'index.sqlite'
+            build(index, [spec])
+            (root/'catalog.yaml').write_text(yaml.safe_dump({'nodes':{'dog':{},'cat':{}},'source_names':{}}))
+            (root/'policy.yaml').write_text(yaml.safe_dump({'groups':{'dog':{'members':['dog']},'cat':{'members':['cat']}}}))
+            script = Path(__file__).resolve().parents[1]/'animal_data.py'
+            for command in ('preview','sample'):
+                output = root/command
+                result = subprocess.run([sys.executable, '-X', 'utf8', str(script), command,
+                    '--index', str(index), '--catalog', str(root/'catalog.yaml'), '--policy', str(root/'policy.yaml'),
+                    '--class-max-images', 'dog=4', '--output', str(output),
+                    *(['--no-repair-images'] if command == 'sample' else [])], capture_output=True, encoding='utf-8')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads((output/'report.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['selected_images'], 16)
+                self.assertEqual(report['class_max_images'], {'dog':4})
+                self.assertIn('| dog | 4 | 4 |', (output/'REPORT.md').read_text(encoding='utf-8'))
+                if command == 'sample':
+                    self.assertEqual(sum(report['split']['class_image_counts']['dog'].values()), 4)
+                    self.assertEqual(sum(report['split']['class_image_counts']['cat'].values()), 12)
+
+    def test_class_cap_argument_parsing(self):
+        from animal_data import parse_class_limits
+        self.assertEqual(parse_class_limits(['dog=5000','cat=0']), {'dog':5000,'cat':0})
+        for values in (['dog=1','dog=2'], ['dog=-1'], ['dog=1.5'], ['dog'], ['=3']):
+            with self.assertRaises(ValueError): parse_class_limits(values)
+
     def test_source_config_selects_different_species_by_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
