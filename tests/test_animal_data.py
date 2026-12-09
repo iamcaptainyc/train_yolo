@@ -36,6 +36,48 @@ def catalog():
 
 
 class AnimalDataTests(unittest.TestCase):
+    def test_every_capped_species_prefers_mixed_images_before_pure_and_source_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            preferred = fixture(root/'preferred',['rabbit','bear'],[6,6],name='animals')
+            mixed = fixture(root/'mixed',['rabbit','bear'],[2,1],name='lila')
+            path = Path(mixed['annotations'][0])
+            data = json.loads(path.read_text())
+            for image in data['images']:
+                data['annotations'].append({'id':100+image['id'],'image_id':image['id'],
+                    'category_id':1 if image['id'] < 2 else 0,'bbox':[40,40,10,10]})
+            path.write_text(json.dumps(data))
+            # Multiple same-species boxes must still count as a pure image.
+            path = Path(preferred['annotations'][0])
+            data = json.loads(path.read_text())
+            data['annotations'].append({'id':100,'image_id':0,'category_id':0,'bbox':[40,40,10,10]})
+            path.write_text(json.dumps(data))
+            index = root/'index.sqlite'
+            build(index,[preferred,mixed])
+            base = {'groups':{'rabbit':{'members':['rabbit']},'bear':{'members':['bear']}},
+                    'class_max_images':{'rabbit':4,'bear':5}, 'negative_fraction':0,
+                    'source_priority':['animals','lila'], 'seed':42}
+            def mixed_rows(chosen):
+                return [row for row in chosen if len({name for name,_ in row['rows']}) > 1]
+            for strategy in ('source_first','hierarchy_first'):
+                policy = {**base,'sampling_priority':strategy}
+                chosen,report,_ = plan(index,catalog(),policy,None)
+                self.assertEqual(len(mixed_rows(chosen)),3)
+                self.assertEqual(len(chosen),6)
+                counts = Counter(name for row in chosen for name in {name for name,_ in row['rows']})
+                self.assertEqual(counts,{'rabbit':4,'bear':5})
+                self.assertEqual(report['class_limit_priority'],'mixed_first')
+                scarce = {**policy,'class_max_images':{'rabbit':2,'bear':2}}
+                chosen,_,_ = plan(index,catalog(),scarce,None)
+                self.assertEqual(len(chosen),2)
+                self.assertEqual(len(mixed_rows(chosen)),2)
+                chosen,_,_ = plan(index,catalog(),policy,2)
+                self.assertEqual(len(chosen),2)
+                self.assertEqual(len(mixed_rows(chosen)),2)
+                again,_,_ = plan(index,catalog(),policy,None)
+                repeated,_,_ = plan(index,catalog(),policy,None)
+                self.assertEqual([row['index_id'] for row in again],[row['index_id'] for row in repeated])
+
     def test_per_class_image_cap_full_and_budgeted_sampling_preserves_whole_images(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -104,7 +104,7 @@ def main():
         budget.add_argument('--all-images',dest='max_images',action='store_const',const=None,
                             help='Explicitly use the default of all eligible images')
         parser.add_argument('--class-max-images', action='extend', nargs='+', metavar='CLASS=N',
-                            help='Hard image limits per output class across all splits, e.g. dog=5000; 0 excludes the class')
+                            help='Hard per-class image limits, e.g. dog=5000; prefer mixed-class images before pure images for every capped class; 0 excludes the class')
         parser.add_argument('--source-first',action=argparse.BooleanOptionalAction,default=None,
                             help='With --max-images, prioritize sources within each class or use --no-source-first for fine-class balance')
         parser.add_argument('--lila-min-area', '--lila-ratio', '--lila_ratio',

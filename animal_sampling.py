@@ -222,13 +222,25 @@ def choose(records, maximum, negative_fraction, seed, source_first=True, class_l
     if maximum<1 or not 0<=negative_fraction<1:
         raise ValueError('Invalid image budget/negative fraction')
     rng = random.Random(seed)
+    class_limits = class_limits or {}
+    record_classes = [{name for name, _ in record['rows']} for record in records]
+
+    def sampling_path(original_path, index):
+        path = ((original_path[0],f'@source_{records[index]["priority"]:08d}',*original_path[1:])
+                if source_first else original_path)
+        if path[0] in class_limits:
+            # Composition outranks source and fine-class priority for EVERY capped
+            # output class. Multiple boxes/subspecies of one output class are pure.
+            composition = '@mixed_0' if len(record_classes[index]) > 1 else '@single_1'
+            path = (path[0], composition, *path[1:])
+        return path
+
     children,leaves,available = defaultdict(set),defaultdict(list),Counter()
     for i,r in enumerate(records):
         prefixes = set()
         for original_path in r['paths']:
             prefixes.update(original_path[:n] for n in range(1,len(original_path)+1))
-            path = ((original_path[0],f'@source_{r["priority"]:08d}',*original_path[1:])
-                    if source_first else original_path)
+            path = sampling_path(original_path, i)
             leaves[path].append(i)
             for n in range(1,len(path)+1):
                 children[path[:n-1]].add(path[:n])
@@ -246,7 +258,6 @@ def choose(records, maximum, negative_fraction, seed, source_first=True, class_l
         queues[path] = groups
     selected,counts = set(),Counter()
     rejected, class_counts = set(), Counter()
-    class_limits = class_limits or {}
     active = {p:set(v) for p,v in children.items()}
 
     def pop(path):
@@ -262,8 +273,9 @@ def choose(records, maximum, negative_fraction, seed, source_first=True, class_l
             return None
         while active.get(path):
             candidates = sorted(active[path])
-            if source_first and len(path)==1:
-                branch = candidates[0]  # Exhaust higher-priority sources within this output class.
+            if ((len(path)==1 and (path[0] in class_limits or source_first))
+                    or (source_first and len(path)==2 and path[0] in class_limits)):
+                branch = candidates[0]  # Mixed first, then source priority inside that composition bucket.
             else:
                 low = min(counts[p] for p in candidates)
                 branch = rng.choice([p for p in candidates if counts[p]==low])
@@ -280,14 +292,13 @@ def choose(records, maximum, negative_fraction, seed, source_first=True, class_l
     while len(selected)<maximum-negative_budget:
         i = pop(())
         if i is None: break
-        classes = {name for name, _ in records[i]['rows']}
+        classes = record_classes[i]
         if any(class_counts[name] >= limit for name, limit in class_limits.items() if name in classes):
             rejected.add(i)
             continue
         selected.add(i)
         class_counts.update(classes)
-        paths = [((p[0],f'@source_{records[i]["priority"]:08d}',*p[1:]) if source_first else p)
-                 for p in records[i]['paths']]
+        paths = [sampling_path(p, i) for p in records[i]['paths']]
         prefixes = {p[:n] for p in paths for n in range(1,len(p)+1)}
         counts.update(prefixes)
     selected.update(negatives[:negative_budget])
@@ -344,6 +355,7 @@ def plan(index,catalog,policy,maximum):
         db.close()
     return chosen,{'maximum_images':maximum,'selected_images':len(chosen),'hierarchy_sampling':details,
         'class_max_images':limits,
+        'class_limit_priority':'mixed_first' if limits else None,
         'requested_groups':list(policy['groups']),
         'allowed_sources':policy.get('allowed_sources'),
         'source_members':policy.get('source_members'),
@@ -577,6 +589,8 @@ def write_preview(report,path):
             actual = sum(report['split']['class_image_counts'].get(name, {}).values()) if final else selected.get(name, 0)
             lines.append(f'| {name} | {limit} | {actual} |')
         lines.append('')
+        if report.get('class_limit_priority') == 'mixed_first':
+            lines += ['所有设置限额的类别均优先保留混合图，再用纯该类图片补足额度。混合按不同输出类别判断，不按框数或原始细类数判断。', '']
     if (ratio := report.get('min_box_area')) is not None:
         if area_classes := report.get('min_box_area_classes'):
             labels = '、'.join(f'`{name}`' for name in area_classes)
