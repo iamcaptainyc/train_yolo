@@ -422,6 +422,9 @@ def main():
                        help='Complete mappable 46-class official boxes for --images-from using local metadata only; no downloads')
     p.add_argument('--images-from', type=Path, help='Existing YOLO dataset defining the exact image set for --complete-labels')
     p.add_argument('--mapping-config', type=Path, default=Path(__file__).resolve().parent/'configs/openimages_sentry46.yaml')
+    p.add_argument('--car-pose-weights', type=Path, help='Local CFV ConvNeXt checkpoint; classify official Car boxes in --complete-labels mode')
+    p.add_argument('--car-device', default='cpu', help='CFV device, e.g. cpu or 0')
+    p.add_argument('--car-batch', type=int, default=32, help='CFV car crop batch size')
     p.add_argument('--yolo-output', type=Path, help='New export directory; defaults to OUTPUT/yolo_bbox')
     p.add_argument('--splits',nargs='+',choices=['train','validation','test'],default=['train','validation','test'])
     p.add_argument('--max-per-class',type=int,default=5000,help='Cap each MERGED OUTPUT class across all requested splits')
@@ -436,6 +439,10 @@ def main():
         p.error('--yolo-output requires --annotations-only, --boxed or --complete-labels')
     if args.images_from and not args.complete_labels:
         p.error('--images-from requires --complete-labels')
+    if args.car_pose_weights and not args.complete_labels:
+        p.error('--car-pose-weights requires --complete-labels')
+    if args.car_batch < 1:
+        p.error('--car-batch must be positive')
     if args.classes:
         args.classes = list(dict.fromkeys(args.classes))
     try:
@@ -451,7 +458,7 @@ def main():
         return run(args)
     except KeyboardInterrupt:
         p.exit(130,'\nInterrupted; downloaded files retained. Rerun the same command.\n')
-    except (OSError,ValueError,KeyError) as exc:
+    except (OSError,ValueError,KeyError,RuntimeError,ImportError) as exc:
         p.exit(1,f'Error: {exc}\n')
 
 

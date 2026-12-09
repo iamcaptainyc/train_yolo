@@ -42,3 +42,25 @@ python download_openimages.py \
 “前框数”按原标签能映射到46类的框计数，原 Pig 等无法映射类另列在 JSON 的 original_raw_box_counts。差值表示数量变化，不保证每个差值都代表新的独立对象。
 
 这只能补齐官方已经标出的可映射框，不保证官方本身没有漏标。建议先核对之前猫狗同图的样本：新输出应同时有29与33，人框应为0。输出已经是46类编号，后续可直接用 merge_yolo_ids 合并，不要再次整体偏移动物 ID。
+
+## 可选：复用 COCO 的 CFV 模型分类 Car 方向
+
+```bash
+python download_openimages.py \
+  --complete-labels \
+  --output datasets/openimages_animals \
+  --images-from yolo_datasets/openimages_animals6_bbox \
+  --yolo-output yolo_datasets/openimages_sentry46_with_car \
+  --car-pose-weights weights/cfv/convnext-multi-weak.pth \
+  --car-device 0 --car-batch 32
+```
+
+使用之前 prepare_coco_vehicles.py 的同一份本地 CFV ConvNeXt-Small 权重和 PyTorch 推理接口；此命令不下载权重。缺少本地文件会报错。`--car-device cpu` 可在 CPU 上运行。
+
+只对官方 Car 框裁剪并预测连续方位角，官方归一化整车框不改变。绝对角度≤45°映射 car_head=1，≥135°映射 car_tail=2，中间为 car_side=3。Truck、Bus、人和动物等其余有效可映射框继续按官方标注输出；不会拿方向模型重做目标检测。
+
+启用后额外生成 car_angles.csv，逐框记录原图、官方坐标、角度、输出类别/ID和是否复用缓存。REPORT.md/bbox_report.json 将车辆方向伪标注单独统计，区别于官方类别标注。方向预测本身需要抽查，不保证 OpenImages 上的方向准确率。
+
+预测缓存位于下载目录 `_metadata/openimages_car_angles.sqlite`。相同权重、预处理版本、源图片路径/文件身份/大小/mtime及车框坐标的预测复用；换权重或输入变化会重算。缓存不读取图片完整内容做哈希。即使上次中断未生成输出目录，已提交的角度仍可供下一次复用；导出阶段本身仍从头扫描官方 CSV 并重建新输出，不是整个流程的逐图断点恢复。
+
+图片解码或模型预测失败时，保留该图其他官方标注，将失败 Car 框写入 unmapped_boxes.csv，详细错误在 bbox_report.json。未加 `--car-pose-weights` 时沿用原行为：Car 作为缺少方向的无法映射项记录。

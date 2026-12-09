@@ -10,8 +10,9 @@ import unittest
 from unittest.mock import patch
 
 import yaml
+from PIL import Image
 
-from openimages_complete import complete_local_annotations, mapper
+from openimages_complete import complete_local_annotations, mapper, LocalCarPredictor, CarModelError
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +51,89 @@ def fixture(root):
 
 
 class CompletionTests(unittest.TestCase):
+    def test_wrong_local_model_stops_without_publishing_partial_dataset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args, images = fixture(Path(tmp))
+            for image in (images[0], images[2]):
+                Image.new('RGB',(100,80),'white').save(image)
+            weights = Path(tmp)/'wrong.pth'
+            weights.write_bytes(b'local invalid model fixture')
+            pose = LocalCarPredictor(weights,'cpu',32)
+            with patch('vehicle_pose.CFVPredictor', side_effect=ValueError('Wrong checkpoint')):
+                with self.assertRaisesRegex(CarModelError,'Could not load'):
+                    complete_local_annotations(args,pose)
+            self.assertFalse(args.yolo_output.exists())
+
+    def test_car_pose_preserves_official_boxes_and_all_other_labels_and_reuses_cache(self):
+        class Pose:
+            digest = 'local-car-pose-model'
+            def __init__(self, angles):
+                self.angles, self.seen = list(angles), 0
+            def predict(self, crops):
+                self.seen += len(crops)
+                result, self.angles = self.angles[:len(crops)], self.angles[len(crops):]
+                return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args, images = fixture(Path(tmp))
+            for image in (images[0], images[2]):
+                Image.new('RGB',(100,80),'white').save(image)
+            csv_path = args.output/'_metadata/train_boxes.csv'
+            with csv_path.open('a') as stream:
+                stream.write(f'{1:016x},/m/4,0.6,0.1,0.9,0.5,0,0\n')
+                stream.write(f'{1:016x},/m/4,0.1,0.2,0.5,0.6,0,0\n')  # duplicate official Car
+            args.car_batch = 2
+            pose = Pose([0,90,180])
+            with patch('download_openimages.download', side_effect=AssertionError('No downloads')):
+                report = complete_local_annotations(args, pose)
+            self.assertEqual(pose.seen,3)
+            counts = report['car_orientation']['counts']
+            self.assertEqual({name:counts[name] for name in ('car_head','car_side','car_tail')},
+                             {'car_head':1,'car_side':1,'car_tail':1})
+            label = args.yolo_output/'labels/train'/images[0].with_suffix('.txt').name
+            rows = [row.split() for row in label.read_text().splitlines()]
+            self.assertEqual({int(row[0]) for row in rows},{0,1,3,29,33,34})
+            self.assertIn(['1','0.3','0.4','0.4','0.4'],rows)
+            self.assertIn(['3','0.75','0.3','0.3','0.4'],rows)
+            tail = args.yolo_output/'labels/val'/images[2].with_suffix('.txt').name
+            self.assertEqual(tail.read_text().split(),['2','0.3','0.4','0.4','0.4'])
+            with (args.yolo_output/'unmapped_boxes.csv').open(newline='') as stream:
+                self.assertNotIn('Car',{row['official_class'] for row in csv.DictReader(stream)})
+            with (args.yolo_output/'car_angles.csv').open(newline='') as stream:
+                audit = list(csv.DictReader(stream))
+            self.assertEqual([row['target_id'] for row in audit],['1','3','2'])
+            self.assertTrue((args.output/'_metadata/openimages_car_angles.sqlite').is_file())
+            args.yolo_output = Path(tmp)/'cached_export'
+            cached = Pose([])
+            second = complete_local_annotations(args,cached)
+            self.assertEqual(cached.seen,0)
+            self.assertEqual(second['car_orientation']['counts']['cached_boxes'],3)
+            self.assertEqual(second['after_boxes_by_class'],report['after_boxes_by_class'])
+            args.yolo_output = Path(tmp)/'new_model'
+            different = Pose([90,90,90])
+            different.digest = 'another-model'
+            third = complete_local_annotations(args,different)
+            self.assertEqual(different.seen,3)
+            self.assertEqual(third['car_orientation']['counts']['car_side'],3)
+
+    def test_failed_car_pose_records_unmapped_but_keeps_other_official_annotations(self):
+        class InvalidPose:
+            digest = 'invalid-test-model'
+            def predict(self,crops):
+                return [float('nan')]*len(crops)
+        with tempfile.TemporaryDirectory() as tmp:
+            args, images = fixture(Path(tmp))
+            for image in (images[0],images[2]):
+                Image.new('RGB',(100,80),'white').save(image)
+            report = complete_local_annotations(args,InvalidPose())
+            self.assertEqual(report['car_orientation']['counts']['failed_boxes'],2)
+            self.assertEqual(report['after_boxes_by_class']['train']['dog'],1)
+            self.assertEqual(report['after_boxes_by_class']['train']['person'],1)
+            self.assertEqual(report['images_by_split'],{'train':1,'val':2})
+            failed = [row for row in report['unmapped_classes'] if row['class']=='Car']
+            self.assertEqual(failed,[{'class':'Car','reason':'car_pose_failed','boxes':2}])
+            self.assertEqual(len(report['car_orientation']['issues']),2)
+
     def test_image_missing_from_local_official_csv_is_explicitly_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             args, images = fixture(Path(tmp))
