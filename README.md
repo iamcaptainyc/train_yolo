@@ -10,6 +10,8 @@ train_yolo/
   download_lila.py          # LILA AWS / Azure / GCP 下载
   download_huggingface.py   # HF 数据集直接落盘、重试及 SnakeAid 本地 YAML
   download_coco.py          # 按类别下载 COCO 2017 带框图片和官方标注，导出 YOLO
+  download_openimages.py    # OpenImages 下载；--complete-labels 仅用本地文件补齐46类框
+  openimages_complete.py    # 复用本地图片和完整官方标注，补齐可映射的46类框
   prepare_coco_vehicles.py  # COCO 下载/复用 → PyTorch 连续角度 → 五类车辆与人、动物
   label_obstacles.py        # 六类/46类权重 → 4～9类障碍物伪标注，支持替换或补充标签
   lila_selection.py        # 有效框筛选、明确空图抽样与图片续传
@@ -42,6 +44,7 @@ train_yolo/
   docs/snake_data.md        # SnakeAid 下载与 Open Images 有框蛇筛选
   docs/model_search.md      # 四模型自动搜索、每轮测试及恢复说明
   docs/animal_data.md       # 通用索引/体型标签/19类方案与30K抽取命令
+  docs/openimages_complete.md # 固定原图片集合，补齐可映射官方框并记录无法映射项
   docs/split_yolo.md        # 平铺/缺少划分数据集的批量重新划分用法
   datasets/                # 本地原始和转换后数据，Git 忽略
   runs/                    # 本地训练结果，Git 忽略

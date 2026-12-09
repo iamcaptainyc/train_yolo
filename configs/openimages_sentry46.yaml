@@ -1,0 +1,24 @@
+# Overrides for official whole-object class names. Other animal names use the
+# same reviewed catalog + camping19 policy as animal_data.py.
+mapping:
+  Person: person
+  Man: person
+  Woman: person
+  Boy: person
+  Girl: person
+  Guardrail: guard_rail
+  Guard rail: guard_rail
+  Zebra: horse
+
+# These categories cannot be assigned a target ID just by changing their names.
+unmapped:
+  Car: requires_car_orientation
+  Vehicle: generic_vehicle_type
+  Traffic light: requires_light_direction_and_color
+  Pig: domestic_or_unspecified_pig_is_not_wild_boar
+  Human face: body_part_not_person_box
+  Human head: body_part_not_person_box
+  Human hand: body_part_not_person_box
+  Human arm: body_part_not_person_box
+  Human leg: body_part_not_person_box
+  Human foot: body_part_not_person_box

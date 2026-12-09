@@ -418,6 +418,10 @@ def main():
                        help='Download official boxes for existing local images and export YOLO')
     modes.add_argument('--boxed', action='store_true',
                        help='Download all images with eligible official boxes for the requested classes and export YOLO')
+    modes.add_argument('--complete-labels', action='store_true',
+                       help='Complete mappable 46-class official boxes for --images-from using local metadata only; no downloads')
+    p.add_argument('--images-from', type=Path, help='Existing YOLO dataset defining the exact image set for --complete-labels')
+    p.add_argument('--mapping-config', type=Path, default=Path(__file__).resolve().parent/'configs/openimages_sentry46.yaml')
     p.add_argument('--yolo-output', type=Path, help='New export directory; defaults to OUTPUT/yolo_bbox')
     p.add_argument('--splits',nargs='+',choices=['train','validation','test'],default=['train','validation','test'])
     p.add_argument('--max-per-class',type=int,default=5000,help='Cap each MERGED OUTPUT class across all requested splits')
@@ -428,11 +432,17 @@ def main():
     if args.max_per_class<1 or args.workers<1 or args.retries<0:
         p.error('Require positive max-per-class/workers and nonnegative retries')
     args.splits = list(dict.fromkeys(args.splits))
-    if args.yolo_output and not (args.annotations_only or args.boxed):
-        p.error('--yolo-output requires --annotations-only or --boxed')
+    if args.yolo_output and not (args.annotations_only or args.boxed or args.complete_labels):
+        p.error('--yolo-output requires --annotations-only, --boxed or --complete-labels')
+    if args.images_from and not args.complete_labels:
+        p.error('--images-from requires --complete-labels')
     if args.classes:
         args.classes = list(dict.fromkeys(args.classes))
     try:
+        if args.complete_labels:
+            from openimages_complete import complete_local_annotations
+            complete_local_annotations(args)
+            return 0
         if args.annotations_only:
             return export_annotations(args)
         if args.boxed:
