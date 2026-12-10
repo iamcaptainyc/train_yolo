@@ -28,6 +28,89 @@ def person_id(names, used, requested=None):
     return 0
 
 
+def empty_class_stats(names):
+    return {cid: {split: Counter(images=0, boxes=0) for split in SPLITS} for cid in names}
+
+
+def count_labels(stats, class_stats, split, counts):
+    stats[split].update(images=1, boxes=sum(counts.values()), negative_images=int(not counts))
+    for cid, count in counts.items():
+        if count:
+            class_stats[cid][split].update(images=1, boxes=count)
+
+
+def save_reports(output, report, names, class_stats):
+    total = Counter()
+    for row in report['splits'].values():
+        total.update(row)
+    report['total'] = total
+    report['classes'] = []
+    for cid, name in names.items():
+        counts = class_stats[cid]
+        report['classes'].append({'id': cid, 'name': name, 'splits': counts,
+                                  'images': sum(row['images'] for row in counts.values()),
+                                  'boxes': sum(row['boxes'] for row in counts.values())})
+    present = sum(row['boxes'] > 0 for row in report['classes'])
+    report['summary'] = {'class_count': len(names), 'present_class_count': present,
+                         'images': total['images'], 'negative_images': total['negative_images'],
+                         'boxes': total['boxes']}
+    lines = ['# 数据集标注统计报告', '',
+             f'定义类别 **{len(names)}** 类，实际有标注 **{present}** 类；图片 **{total["images"]:,}** 张，'
+             f'负样本 **{total["negative_images"]:,}** 张，标注框 **{total["boxes"]:,}** 个。', '',
+             '## 数据集划分', '', '| 划分 | 图片数 | 负样本数 | 标注框数 |',
+             '| --- | ---: | ---: | ---: |']
+    for split, row in [*report['splits'].items(), ('合计', total)]:
+        lines.append(f'| {split} | {row["images"]:,} | {row["negative_images"]:,} | {row["boxes"]:,} |')
+    lines += ['', '## 完整类别统计', '',
+              '图片数指包含该类标注的图片数，同一图片有多个同类框也只计一张；多类别图片会分别计入各类，'
+              '所以各类图片数之和不等于数据集总图片数。空标签计为负样本，零样本类别也列出。', '',
+              '| ID | 类别 | train图片 | train框 | val图片 | val框 | test图片 | test框 | 总图片 | 总框 |',
+              '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+    for row in report['classes']:
+        values = [row['splits'][split][key] for split in SPLITS for key in ('images', 'boxes')]
+        values += [row['images'], row['boxes']]
+        lines.append(f'| {row["id"]} | {row["name"]} | ' + ' | '.join(f'{n:,}' for n in values) + ' |')
+    if 'added_person_boxes' in total:
+        people = next(item for item in report['classes'] if item['name'] == 'person')
+        lines += ['', '## 人框补标过程记录', '',
+                  '| 划分 | 原框 | 原人框 | 新增人框 | 最终人框 | 新增人框图片 | 审核预览 | 重复预测跳过 |',
+                  '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+        for split, row in [*report['splits'].items(), ('合计', total)]:
+            final_people = people['boxes'] if split == '合计' else people['splits'][split]['boxes']
+            values = [row.get('original_boxes', 0), row.get('original_person_boxes', 0),
+                      row.get('added_person_boxes', 0), final_people, row.get('images_with_added_people', 0),
+                      row.get('preview_images', 0), row.get('duplicates_skipped', 0)]
+            lines.append(f'| {split} | ' + ' | '.join(f'{n:,}' for n in values) + ' |')
+        lines += ['', '补标过程记录沿用上次保存的记录；完整类别与划分统计反映当前输出标签。',
+                  '新增人框图片的全部标注预览见 preview/person；新增框明细见 added_people.csv。']
+    lines += ['', f'未完成项 {len(report.get("issues", []))}，异常详情见 report.json。',
+              '统计范围为 data.yaml 指定的划分；未标注的真实目标不计入统计，伪标注需要审核。']
+    atomic_text(output/'report.json', json.dumps(report, ensure_ascii=False, indent=2)+'\n')
+    atomic_text(output/'REPORT.md', '\n'.join(lines)+'\n')
+
+
+def report_only(output):
+    """Recount existing final labels without weights, inference, or image decoding."""
+    output = output.expanduser().resolve()
+    source = load_dataset(output)
+    path = output/'report.json'
+    report = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {'issues': []}
+    stats = {split: Counter(report.get('splits', {}).get(split, {})) for split in SPLITS}
+    # Preserve saved inference history; recount dataset totals from final labels.
+    for row in stats.values():
+        for key in ('images', 'boxes', 'negative_images'):
+            row[key] = 0
+    class_stats = empty_class_stats(source['names'])
+    for split in SPLITS:
+        for image in tqdm(images_for(source, split), desc=f'Count labels {split}', unit='img'):
+            _, counts = validate_label(label_for(image), source)
+            count_labels(stats, class_stats, split, counts)
+    report['splits'] = stats
+    save_reports(output, report, source['names'], class_stats)
+    print(f'Report updated: {output/"REPORT.md"}; no inference or label changes.')
+    return report
+
+
 def generate(args, model):
     source = load_dataset(args.data)
     output = args.output.expanduser().resolve()
@@ -76,8 +159,9 @@ def generate(args, model):
     preview = output/'preview/person'
     preview.mkdir(parents=True,exist_ok=True)
     font = load_font()
-    stats = {split:Counter(images=0,original_boxes=0,original_person_boxes=0,added_person_boxes=0,
+    stats = {split:Counter(images=0,boxes=0,negative_images=0,original_boxes=0,original_person_boxes=0,added_person_boxes=0,
                            images_with_added_people=0,duplicates_skipped=0,preview_images=0) for split in SPLITS}
+    class_stats = empty_class_stats(names)
     manifests, issues, attempt = {s:[] for s in SPLITS}, [], Counter()
     db = sqlite3.connect(output/'person_predictions.sqlite')
     db.execute('CREATE TABLE IF NOT EXISTS predictions(image TEXT PRIMARY KEY,signature TEXT,rows TEXT)')
@@ -104,7 +188,10 @@ def generate(args, model):
                 db.execute('INSERT OR REPLACE INTO predictions VALUES (?,?,?)',
                            (str(image),signature,json.dumps(predictions)))
         row = stats[split]
-        row.update(images=1,original_boxes=sum(counts.values()),original_person_boxes=counts[target_id],
+        final_counts = counts.copy()
+        final_counts.update(int(box[0]) for box in added)
+        count_labels(stats, class_stats, split, final_counts)
+        row.update(original_boxes=sum(counts.values()),original_person_boxes=counts[target_id],
                    added_person_boxes=len(added),images_with_added_people=int(bool(added)),
                    duplicates_skipped=duplicates)
         manifests[split].append(f'./images/{split}/{target.name}\n')
@@ -187,29 +274,12 @@ def generate(args, model):
         atomic_text(output/f'{split}.txt',''.join(manifests[split]))
         if source['config'].get(split) or manifests[split]:
             config[split] = f'{split}.txt'
-    total = Counter()
-    for row in stats.values():
-        total.update(row)
-    report = {'settings':state,'splits':stats,'total':total,'attempt':attempt,'issues':issues,
-              'padding_ids':padding,'completed':not issues,
-              'label_rule':'all original labels unchanged + deduplicated person predictions only'}
+    report = dict(settings=state,splits=stats,attempt=attempt,issues=issues,
+                  padding_ids=padding,completed=not issues,
+                  label_rule='all original labels unchanged + deduplicated person predictions only')
     atomic_text(output/'data.yaml',yaml.safe_dump(config,sort_keys=False))
-    atomic_text(output/'report.json',json.dumps(report,ensure_ascii=False,indent=2)+'\n')
-    lines = ['# 人框补充伪标注报告','',
-             f'图片 **{total["images"]:,}** 张；新增人框 **{total["added_person_boxes"]:,}** 个；'
-             f'新增人框的图片 **{total["images_with_added_people"]:,}** 张。','',
-             f'person 的目标 ID 为 {target_id}。全部原框及其坐标文本保留；只提取模型 person 预测，其他预测丢弃。',
-             '', '| 划分 | 图片 | 原框 | 原人框 | 新增人框 | 最终人框 | 新增人框图片 | 审核预览 | 重复预测跳过 |',
-             '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
-    for split,row in [*stats.items(),('合计',total)]:
-        lines.append(f'| {split} | {row["images"]:,} | {row["original_boxes"]:,} | {row["original_person_boxes"]:,} | '
-                     f'{row["added_person_boxes"]:,} | {row["original_person_boxes"]+row["added_person_boxes"]:,} | '
-                     f'{row["images_with_added_people"]:,} | {row["preview_images"]:,} | {row["duplicates_skipped"]:,} |')
-    lines += ['', '仅实际新增人框的图片保存到 preview/person，每张图绘制全部原有框和新增框。',
-              '新增框的坐标、置信度、原图与预览路径见 added_people.csv；异常见 report.json。',
-              '未检出不等于没有人；新增框为模型预测，需要审核。原图和原标签不修改，图片硬链接，划分沿用输入。',
-              f'未完成项 {len(issues)}；中断或有异常时重跑原命令，已缓存预测可复用。']
-    atomic_text(output/'REPORT.md','\n'.join(lines)+'\n')
+    save_reports(output, report, names, class_stats)
+    total = report['total']
     if not issues:
         marker.unlink()
     print(f'Added {total["added_person_boxes"]} person boxes in {total["images_with_added_people"]} images.\n'
@@ -219,7 +289,8 @@ def generate(args, model):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data',type=Path,required=True)
+    parser.add_argument('--data',type=Path)
+    parser.add_argument('--report-only',action='store_true',help='Only recount labels in --output and update reports; no model or weights needed')
     parser.add_argument('--weights',type=Path,default=Path('weights/yolo11x.pt'),help='Existing local YOLO11x checkpoint; never auto-download')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--person-id',type=int,choices=[0],help='Person ID is always 0 in the fixed 46-class schema (default).')
@@ -233,6 +304,12 @@ def main():
     parser.add_argument('--preview-size',type=int,default=960)
     args = parser.parse_args()
     try:
+        if args.report_only:
+            with FileLock(str(args.output)+'.lock',timeout=0):
+                report_only(args.output)
+            return
+        if args.data is None:
+            raise ValueError('--data is required unless --report-only is used')
         if not args.weights.is_file():
             raise ValueError(f'Local weights missing: {args.weights}; place yolo11x.pt here or pass --weights. Nothing downloaded.')
         if any(not 0 < value <= 1 for value in (args.conf,args.iou,args.duplicate_iou)) or min(args.imgsz,args.batch,args.max_det,args.preview_size) < 1:
