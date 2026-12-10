@@ -14,6 +14,7 @@ train_yolo/
   openimages_complete.py    # 复用本地图片和完整官方标注，补齐可映射的46类框
   prepare_coco_vehicles.py  # COCO 下载/复用 → PyTorch 连续角度 → 五类车辆与人、动物
   label_obstacles.py        # 六类/46类权重 → 4～9类障碍物伪标注，支持替换或补充标签
+  label_people.py           # YOLO11x只补人框，保留全部原标注，新增框图输出preview/person审核
   lila_selection.py        # 有效框筛选、明确空图抽样与图片续传
   requirements-lila.txt    # 仅下载 LILA 所需 Python 依赖
   kaggle_resume.py          # 整包 Range 续传与校验
