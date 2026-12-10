@@ -11,6 +11,7 @@ from PIL import Image
 import yaml
 
 from label_people import generate
+from label_obstacles import fixed_names
 
 
 def box(cid, coords, conf=.9):
@@ -38,9 +39,9 @@ def setup(root):
             image.parent.mkdir(parents=True,exist_ok=True)
             label.parent.mkdir(parents=True,exist_ok=True)
             Image.new('RGB',(400,300),'white').save(image)
-            label.write_bytes(b'1 0.500 0.5 0.3 0.4\n2 0.4 0.4 0.1 0.1\n0 0.2 0.2 0.1 0.1'
-                              if split == 'train' and i == 0 else b'1 0.5 0.5 0.3 0.4\n')
-    (source/'data.yaml').write_text(yaml.safe_dump({'names':{0:'person',1:'cat',2:'dog'},
+            label.write_bytes(b'29 0.500 0.5 0.3 0.4\n33 0.4 0.4 0.1 0.1\n0 0.2 0.2 0.1 0.1'
+                              if split == 'train' and i == 0 else b'29 0.5 0.5 0.3 0.4\n')
+    (source/'data.yaml').write_text(yaml.safe_dump({'names':fixed_names(),
                                                    'train':'images/train','val':'images/val'}))
     weights = root/'local.pt'
     weights.write_bytes(b'synthetic weights for tests, not loaded')
@@ -77,11 +78,14 @@ class PersonTests(unittest.TestCase):
             self.assertEqual(report['total']['duplicates_skipped'],4)
             self.assertEqual(report['total']['preview_images'],3)
             self.assertEqual(render.call_count,3)
-            self.assertEqual({row[0] for row in render.call_args_list[0].args[1]},{0,1,2})
+            self.assertEqual({row[0] for row in render.call_args_list[0].args[1]},{0,29,33})
             self.assertEqual(len(list((args.output/'preview/person').glob('*.jpg'))),3)
             for p in (args.output/'labels').rglob('*.txt'):
                 self.assertTrue(any(p.read_bytes().startswith(raw) for raw in originals.values()))
-                self.assertTrue(all(int(row.split()[0]) in (0,1,2) for row in p.read_text().splitlines()))
+                self.assertTrue(all(int(row.split()[0]) in (0,29,33) for row in p.read_text().splitlines()))
+            config = yaml.safe_load((args.output/'data.yaml').read_text())
+            self.assertEqual(config['names'],fixed_names())
+            self.assertEqual(config['nc'],46)
             for name, raw in originals.items(): self.assertEqual(Path(name).read_bytes(),raw)
             for image in (args.output/'images').rglob('*.jpg'):
                 self.assertTrue(any(os.path.samefile(image,src) for src in (args.data/'images').rglob('*.jpg')))
@@ -108,15 +112,44 @@ class PersonTests(unittest.TestCase):
                 generate(args,Model())
             self.assertFalse(args.output.exists())
             args.person_id = None
-            report = generate(args,Model())
-            self.assertEqual(report['settings']['person_id'],3)
-            self.assertEqual(yaml.safe_load((args.output/'data.yaml').read_text())['names'][0],'bear')
-            args.output = root/'unused_slot'
-            args.person_id = 0
+            with self.assertRaisesRegex(ValueError,'already used'):
+                generate(args,Model())
+            self.assertFalse(args.output.exists())
+            # Unused definitions can be replaced regardless of placeholder spelling.
+            for cid in range(27):
+                config['names'][cid] = f'not_a_reserved_name_{cid}'
+            original_yaml = yaml.safe_dump(config)
+            (args.data/'data.yaml').write_text(original_yaml)
             label = args.data/'labels/train/0.txt'
-            label.write_bytes(b'1 0.500 0.5 0.3 0.4\n2 0.4 0.4 0.1 0.1\n')
+            label.write_bytes(b'29 0.500 0.5 0.3 0.4\n33 0.4 0.4 0.1 0.1\n')
             report = generate(args,Model())
             self.assertEqual(report['settings']['person_id'],0)
+            actual = yaml.safe_load((args.output/'data.yaml').read_text())
+            self.assertEqual(actual['names'],fixed_names())
+            self.assertEqual(actual['nc'],46)
+            self.assertEqual((args.data/'data.yaml').read_text(),original_yaml)
+
+    def test_other_used_id_conflicts_are_not_silently_renamed(self):
+        for cid, name in [(29,'dog'), (46,'cat')]:
+            with self.subTest(cid=cid), tempfile.TemporaryDirectory() as tmp:
+                args = setup(Path(tmp))
+                config = yaml.safe_load((args.data/'data.yaml').read_text())
+                config['names'][cid] = name
+                (args.data/'data.yaml').write_text(yaml.safe_dump(config))
+                (args.data/'labels/train/0.txt').write_text(f'{cid} 0.5 0.5 0.2 0.2\n')
+                model = Model()
+                with self.assertRaisesRegex(ValueError,'already used'):
+                    generate(args,model)
+                self.assertEqual(model.seen,0)
+                self.assertFalse(args.output.exists())
+
+    def test_nonzero_person_id_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = setup(Path(tmp))
+            args.person_id = 46
+            with self.assertRaisesRegex(ValueError,'requires person ID 0'):
+                generate(args,Model())
+            self.assertFalse(args.output.exists())
 
     def test_failed_preview_is_reported_then_retried_from_cached_predictions(self):
         with tempfile.TemporaryDirectory() as tmp:

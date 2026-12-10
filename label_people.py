@@ -12,25 +12,20 @@ from filelock import FileLock
 from tqdm import tqdm
 import yaml
 
-from label_obstacles import append_predictions, prediction_rows
+from label_obstacles import append_predictions, fixed_names, prediction_rows
 from merge_yolo_ids import SPLITS, atomic_text, images_for, label_for, load_dataset, validate_label
 from visualize_yolo import load_font, render_image
 
 
 def person_id(names, used, requested=None):
-    matches = [cid for cid,name in names.items() if name.strip().casefold() == 'person']
-    if len(matches) > 1:
-        raise ValueError('Input has multiple person IDs; resolve them before adding labels')
-    if requested is not None and requested < 0:
-        raise ValueError('--person-id must be nonnegative')
-    if matches:
-        if requested is not None and requested != matches[0]:
-            raise ValueError(f'Existing person ID is {matches[0]}; do not create a second one')
-        return matches[0]
-    target = max(names)+1 if requested is None else requested
-    if used[target]:
-        raise ValueError(f'ID {target} is already used by {names[target]!r}; original IDs cannot be overwritten')
-    return target
+    canonical = fixed_names()
+    if requested not in (None, 0):
+        raise ValueError('The fixed 46-class schema requires person ID 0; omit --person-id or use 0')
+    for cid, count in used.items():
+        if count and (cid not in canonical or names[cid].strip().casefold() != canonical[cid]):
+            raise ValueError(f'ID {cid} is already used by {names[cid]!r}, but the fixed 46-class schema '
+                             f'requires {canonical.get(cid, "no such ID")!r}; remap the source first')
+    return 0
 
 
 def generate(args, model):
@@ -57,11 +52,8 @@ def generate(args, model):
     if not records:
         raise ValueError('No images in input splits')
     target_id = person_id(source['names'], used, args.person_id)
-    names = dict(source['names'])
-    if target_id not in names or names[target_id].strip().casefold() != 'person':
-        names[target_id] = 'person'
-    padding = [cid for cid in range(max(names)+1) if cid not in names]
-    names = {cid:names.get(cid,f'reserved_{cid}') for cid in range(max(names)+1)}
+    names = fixed_names()
+    padding = []
     model_names = dict(enumerate(model.names)) if isinstance(model.names,list) else model.names
     matches = [int(cid) for cid,name in model_names.items() if str(name).strip().casefold() == 'person']
     if len(matches) != 1:
@@ -69,7 +61,7 @@ def generate(args, model):
     mapping = {matches[0]:target_id}
     with args.weights.open('rb') as stream:
         digest = hashlib.file_digest(stream,'sha256').hexdigest()
-    state = json.loads(json.dumps({'version':1, 'source_yaml':str(source['yaml']), 'names':names,
+    state = json.loads(json.dumps({'version':2, 'source_yaml':str(source['yaml']), 'names':names,
         'person_id':target_id, 'model_person_id':matches[0], 'weights_sha256':digest,
         'conf':args.conf, 'iou':args.iou, 'duplicate_iou':args.duplicate_iou, 'max_det':args.max_det,
         'imgsz':args.imgsz, 'batch':args.batch, 'device':args.device, 'preview_size':args.preview_size}))
@@ -230,7 +222,7 @@ def main():
     parser.add_argument('--data',type=Path,required=True)
     parser.add_argument('--weights',type=Path,default=Path('weights/yolo11x.pt'),help='Existing local YOLO11x checkpoint; never auto-download')
     parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('--person-id',type=int,help='Use existing person ID by default; otherwise append a new ID. Explicit unused IDs are allowed.')
+    parser.add_argument('--person-id',type=int,choices=[0],help='Person ID is always 0 in the fixed 46-class schema (default).')
     parser.add_argument('--conf',type=float,default=.5)
     parser.add_argument('--iou',type=float,default=.7)
     parser.add_argument('--duplicate-iou',type=float,default=.5)
