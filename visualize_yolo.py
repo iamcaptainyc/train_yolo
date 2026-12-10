@@ -249,7 +249,7 @@ def visualize(source, output, *, split='all', data=None, labels=None, limit=None
     return report
 
 
-def visualize_dataset(source, classes=None, *, split='all'):
+def visualize_dataset(source, classes=None, *, split='all', by_class=False):
     root = Path(source).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f'Expected a YOLO dataset directory: {root}')
@@ -285,12 +285,17 @@ def visualize_dataset(source, classes=None, *, split='all'):
     folders = set(folder_names.values()) if names else {
         p.name for p in output.iterdir() if p.name.isdecimal()
     }
-    for folder in folders:
+    for folder in folders if by_class else ():
         class_dir = output/folder
         if class_dir.is_symlink() or (class_dir.exists() and not class_dir.is_dir()):
             raise ValueError(f'Expected a regular class directory: {class_dir}')
         for split in SPLITS:
             split_dir = class_dir/split
+            if split_dir.is_symlink() or (split_dir.exists() and not split_dir.is_dir()):
+                raise ValueError(f'Expected a regular split directory: {split_dir}')
+    if not by_class:
+        for name in SPLITS:
+            split_dir = output/name
             if split_dir.is_symlink() or (split_dir.exists() and not split_dir.is_dir()):
                 raise ValueError(f'Expected a regular split directory: {split_dir}')
     font = load_font()
@@ -303,16 +308,16 @@ def visualize_dataset(source, classes=None, *, split='all'):
                 class_ids = {box[0] for box in boxes}
                 if selected is not None:
                     class_ids &= selected
-                if not class_ids:
+                if not class_ids and (selected is not None or by_class):
                     continue
-                preview = render_image(image, boxes, names, font, max_size=960)
+                preview = render_image(image, boxes, names, font, max_size=960,
+                                       status='ok' if boxes else 'empty_label')
                 encoded = BytesIO()
                 preview.save(encoded, format='JPEG', quality=78, optimize=True)
                 jpeg = encoded.getvalue()
-                for cid in sorted(class_ids):
-                    folder = folder_names.get(cid, str(cid))
-                    folders.add(folder)
-                    target = output/folder/split/f'{index:06d}_{image.stem[:100]}.jpg'
+                destinations = [output/folder_names.get(cid,str(cid))/split for cid in sorted(class_ids)] if by_class else [output/split]
+                for directory in destinations:
+                    target = directory/f'{index:06d}_{image.stem[:100]}.jpg'
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if target.is_symlink():
                         raise ValueError(f'Expected a regular preview image: {target}')
@@ -321,12 +326,16 @@ def visualize_dataset(source, classes=None, *, split='all'):
             except (OSError, ValueError, SyntaxError) as exc:
                 issues.append({'image': str(image), 'split': split, 'error': str(exc)})
     counts = defaultdict(dict)
-    for folder in sorted(folders):
+    for folder in sorted(folders) if by_class else ():
         for split in SPLITS:
             count = sum(p.is_file() for p in (output/folder/split).glob('*.jpg'))
             if count:
                 counts[folder][split] = count
-    report = {'counts': counts, 'issues': issues, 'class_folders': folder_names}
+    if not by_class:
+        counts = {name:sum(p.is_file() for p in (output/name).glob('*.jpg'))
+                  for name in SPLITS if (output/name).is_dir()}
+    report = {'layout':'class/split' if by_class else 'split', 'counts': counts,
+              'issues': issues, 'class_folders': folder_names if by_class else {}}
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
     print(f'Exported {written} previews to {output}; issues: {len(issues)}')
     return int(bool(issues))
@@ -334,15 +343,16 @@ def visualize_dataset(source, classes=None, *, split='all'):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('dataset', nargs='?', help='YOLO dataset directory; save to preview/<class>/<split>')
+    parser.add_argument('dataset', nargs='?', help='YOLO dataset directory; save to preview/<split> by default')
+    parser.add_argument('--by-class', action='store_true', help='Dataset mode: use the old preview/<class>/<split> layout')
     parser.add_argument('--source', help='Legacy mode: dataset directory/YAML, image directory, or single image')
-    parser.add_argument('--output', default='runs/labels_preview', help='New directory for JPEG previews and report.json')
+    parser.add_argument('--output', default='runs/labels_preview', help='Source mode: new directory for JPEG previews and report.json')
     parser.add_argument('--data', help='Optional dataset YAML supplying class names')
     parser.add_argument('--labels', help='Labels directory mirroring the selected image directory')
     parser.add_argument('--split', choices=('all', 'train', 'val', 'test'), default='all')
-    parser.add_argument('--classes', nargs='+', help='Class IDs or exact names; select class folders in dataset mode')
+    parser.add_argument('--classes', nargs='+', help='Class IDs or exact names; dataset mode selects images but draws every box')
     parser.add_argument('--limit', type=int, default=None,
-                        help='Random sample size; 0 exports all (default: all matches with --classes, otherwise 100)')
+                        help='Source mode sample size; 0 exports all (default: all matches with --classes, otherwise 100); dataset mode exports all')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--max-size', type=int, default=1600, help='Maximum preview width/height')
     parser.add_argument('--line-width', type=int, default=3, help='Box stroke in preview pixels')
@@ -351,12 +361,15 @@ def main(argv=None):
     if bool(args.dataset) == bool(args.source):
         parser.error('Provide a dataset directory or --source')
     if args.dataset and any(value != parser.get_default(name) for name, value in vars(args).items()
-                            if name not in ('dataset', 'classes', 'split')):
-        parser.error('Dataset mode accepts a directory and optional --classes and --split; use --source for other options')
+                            if name not in ('dataset', 'classes', 'split', 'by_class')):
+        parser.error('Dataset mode accepts a directory and optional --classes, --split, --by-class; use --source for other options')
+    if args.source and args.by_class:
+        parser.error('--by-class requires a dataset directory')
     try:
         if args.dataset:
-            return visualize_dataset(args.dataset, args.classes, split=args.split)
+            return visualize_dataset(args.dataset, args.classes, split=args.split, by_class=args.by_class)
         del args.dataset
+        del args.by_class
         report = visualize(**vars(args))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         parser.exit(1, f'Error: {exc}\n')

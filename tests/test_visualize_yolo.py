@@ -261,10 +261,43 @@ class VisualizeTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, encoding='utf-8')
             self.assertEqual(result.returncode, 0, result.stderr)
             output = dataset / 'preview'
-            self.assertEqual(len(list((output/'dog/val').glob('*.jpg'))), 1)
-            self.assertFalse((output/'dog/test').exists())
+            self.assertEqual(len(list((output/'val').glob('*.jpg'))), 1)
+            self.assertFalse((output/'test').exists())
+            self.assertFalse((output/'dog').exists())
             report = json.loads((output/'report.json').read_text(encoding='utf-8'))
-            self.assertEqual(report['counts'], {'dog': {'val': 1}})
+            self.assertEqual(report['counts'], {'val': 1})
+            self.assertEqual(report['layout'], 'split')
+
+    def test_default_dataset_layout_exports_all_split_images_and_all_boxes_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mixed = self.make_image(root,'images/val/shared.png',
+                                    '0 0.2 0.5 0.2 0.4\n1 0.7 0.5 0.2 0.4\n')
+            self.make_image(root,'images/val/empty.png','')
+            for index in range(100):
+                self.make_image(root,f'images/val/cat{index:03d}.png')
+            (root/'data.yaml').write_text(yaml.safe_dump(
+                {'names':['cat','dog'],'train':'images/unavailable','val':'images/val'}))
+            script = Path(__file__).resolve().parents[1]/'visualize_yolo.py'
+            command = [sys.executable,'-X','utf8',str(script),str(root),'--split','val']
+            original = mixed.read_bytes(), (root/'labels/val/shared.txt').read_bytes()
+            result = subprocess.run(command,capture_output=True,encoding='utf-8')
+            self.assertEqual(result.returncode,0,result.stderr)
+            previews = list((root/'preview/val').glob('*.jpg'))
+            self.assertEqual(len(previews),102)  # No implicit 100-image sampling or duplicate per-class copies.
+            self.assertFalse((root/'preview/cat').exists())
+            self.assertFalse((root/'preview/dog').exists())
+            preview, = (root/'preview/val').glob('*_shared.jpg')
+            with Image.open(preview) as image:
+                header = image.height-200
+                self.assertLess(min(image.getpixel((240,header+100))),235)  # Dog box is visible.
+            self.assertEqual((mixed.read_bytes(),(root/'labels/val/shared.txt').read_bytes()),original)
+            # Existing preview/val is reusable; no "new directory" error.
+            result = subprocess.run(command+['--classes','cat'],capture_output=True,encoding='utf-8')
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(len(list((root/'preview/val').glob('*.jpg'))),102)
+            with Image.open(preview) as image:
+                self.assertLess(min(image.getpixel((240,image.height-200+100))),235)
 
     def test_cli_dataset_groups_by_class_and_split_and_preserves_all_boxes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -280,7 +313,7 @@ class VisualizeTests(unittest.TestCase):
                     self.make_image(dataset, 'images/test/dog.png', '1 0.5 0.5 0.4 0.4\n')
                     config = {'names': ['cat', 'dog'], **{s:f'images/{s}' for s in ('train','val','test')}}
                     (dataset/'data.yaml').write_text(yaml.safe_dump(config), encoding='utf-8')
-                    command = [sys.executable, '-X', 'utf8', str(script), str(dataset), *classes]
+                    command = [sys.executable, '-X', 'utf8', str(script), str(dataset), '--by-class', *classes]
                     result = subprocess.run(command, capture_output=True, encoding='utf-8')
                     self.assertEqual(result.returncode, 0, result.stderr)
                     output = dataset/'preview'

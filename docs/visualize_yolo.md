@@ -17,13 +17,24 @@ python preview_scene.py yolo_datasets/animals_all \
 
 ```bash
 python visualize_yolo.py datasets/animals_yolo
+python visualize_yolo.py datasets/animals_yolo --split val
 python visualize_yolo.py datasets/animals_yolo --classes fox rabbit
 python visualize_yolo.py yolo_datasets/stanford_dogs --split val --classes dog
 ```
 
-直接传数据集目录时，脚本按原划分输出到 `preview/类别/train`、`preview/类别/val`、`preview/类别/test`。默认处理全部划分，`--split val` 可只处理验证集。默认导出所有有标注框的类别。`--classes` 可传类别名或 ID，控制生成哪些类别目录。可以先导出野猪，再运行一次追加熊，两个类别的预览共用一个 `preview`。重复导出同名预览文件时会覆盖该文件。多类别图片在各匹配目录各保存一份，每份保留全部框和图例。图像区域最长边为 960 像素，JPEG 质量为 78。无框图片跳过，`preview/report.json` 汇总目录中已有的预览数量及本次运行发现的错误。
+直接传数据集目录时，默认按原划分输出到数据集内 `preview/train/`、`preview/val/`、`preview/test/`，不用指定 `--output`。每张图片只保存一份，绘制全部类别的框和图例，不再默认创建类别子目录。默认处理全部图片及划分（不抽样），`--split val` 只处理验证集。空标签图片也会生成预览，便于检查漏标。
 
-使用 `--source` 可访问自定义输出、抽样和单图预览模式。
+`--classes` 可传类别名或 ID，仅筛选包含这些类别的图片；入选图片依然绘制全部框。已有 preview/split 可以重复使用，重复同名文件会覆盖，原图和原标签不修改。图像区域最长边960像素，JPEG质量78。`preview/report.json` 的 layout=split、counts 按 split 汇总现有预览数；历史预览文件不会自动删除，原先生成的类别目录也不会自动搬迁或删除。
+
+若仍需旧版按类别分目录的形式，显式加 `--by-class`：
+
+```bash
+python visualize_yolo.py datasets/animals_yolo --by-class
+```
+
+这时输出 `preview/类别/split/`，多类别图片会保存到各匹配类别目录，仍保留所有框；无框图片跳过。
+
+以下 `--source` 模式用于自定义输出、抽样和单图预览，保持原有行为（包括其类别筛选绘框规则），与上述数据集默认模式区分。
 
 ```bash
 # 数据集根目录：默认以种子 42 随机抽取 100 张
