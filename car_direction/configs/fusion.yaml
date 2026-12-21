@@ -1,0 +1,23 @@
+seed: 2026
+min_short_px: 16
+reference_votes: 12
+orient_size: 280
+orient_padding: [1.25, 1.4, 1.35]
+orient_beta: 3.0
+orient_min_strength: 0.10
+boundary: 5
+tta_spread: 20
+model_spread: 25
+min_weight_share: 0.60
+min_ref_class: 15
+min_gap: 0.05
+min_f1: 0.45
+min_kp_precision: 0.80
+min_precision: 0.90
+preview_count: 12
+batch:
+  cfv: 64
+  cfv_reference: 64
+  kitti: 32
+  orient: 14
+  keypoints: 8
