@@ -9,9 +9,10 @@ def write_report(stage, report, names):
     lines = [
         "# COCO 轿车方向重标报告",
         "",
-        f"已核对 {t['images']:,} 张原含轿车的图片，图片全部为硬链接。标签独立写入，保留原划分和 46 类 ID。",
-        f"轿车框共 {t['input_cars']:,} 个，排除原图短边小于 {report['min_short_px']:g} 像素的 {t.get('removed', 0):,} 个。"
-        f"重新投票 {t['rescored']:,} 个，其中 {t.get('changed', 0):,} 个方向与旧标注不同，"
+        f"全量保留 {t['images']:,} 张原图，含轿车 {t.get('car_images', 0):,} 张，"
+        f"无轿车 {t['images'] - t.get('car_images', 0):,} 张。图片为硬链接，标签独立写入，保留原划分和 46 类 ID。",
+        f"轿车框共 {t.get('input_cars', 0):,} 个，排除原图短边小于 {report['min_short_px']:g} 像素的 {t.get('removed', 0):,} 个。"
+        f"重新投票 {t.get('rescored', 0):,} 个，其中 {t.get('changed', 0):,} 个方向与旧标注不同，"
         f"另有 {t.get('other', 0):,} 个非轿车框原样保留。方向变化数不能代表纠错数。",
         "",
         "| 划分 | 图片 | 原轿车框 | 删除小框 | 重标 | 改方向 | 其他框 | 空标签图片 |",

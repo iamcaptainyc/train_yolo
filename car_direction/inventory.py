@@ -13,10 +13,10 @@ import yaml
 
 HOME = Path(__file__).resolve().parent
 ROOT = HOME.parent
-sys.path.insert(0, str(ROOT))
-from merge_yolo_ids import images_for, label_for, load_dataset, validate_label
+sys.path.insert(1, str(ROOT))
+from merge_yolo_ids import images_for, label_for, load_dataset, validate_label  # noqa: E402
 
-from decision import CLASSES
+CLASSES = {1: "car_head", 2: "car_tail", 3: "car_side"}
 
 SPLITS = ("train", "val", "test")
 
@@ -29,7 +29,8 @@ def save(path, obj):
     path.parent.mkdir(exist_ok=True, parents=True)
     part = path.with_suffix(path.suffix + ".tmp")
     part.write_text(
-        json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf8"
+        json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf8",
     )
     part.replace(path)
 
@@ -53,7 +54,9 @@ def rewrite(raw, updates):
             raise ValueError(f"Unexpected car ID on source line {i}")
         if new != old:
             start, end = match.span(1)
-            lines[i - 1] = lines[i - 1][:start] + str(new).encode("ascii") + lines[i - 1][end:]
+            lines[i - 1] = (
+                lines[i - 1][:start] + str(new).encode("ascii") + lines[i - 1][end:]
+            )
     return prefix + b"".join(lines)
 
 
@@ -64,51 +67,54 @@ def stamp(path):
 
 def inspect_source(source):
     data = load_dataset(source)
-    expected = yaml.safe_load((ROOT / "configs/coco_sentry46.yaml").read_text(encoding="utf8"))["names"]
+    expected = yaml.safe_load(
+        (ROOT / "configs/coco_sentry46.yaml").read_text(encoding="utf8")
+    )["names"]
     if data["names"] != expected or len(expected) != 46:
         raise ValueError("Source must have the exact 46-class ID table")
     return data
 
 
-def scan(dataset, splits, reference=False, blocked=None):
-    ids = {k: v for k, v in dataset["names"].items() if v in CLASSES.values()}
-    if len(ids) != 3 or len(set(ids.values())) != 3:
-        raise ValueError(f"Need one class for each of {list(CLASSES.values())}")
-    targets = {k: next(i for i, target in CLASSES.items() if name == target) for k, name in ids.items()}
+def scan(dataset, splits):
+    """Record the entire dataset. Only cars need pixel dimensions and inference IDs."""
     seen, used_names, entries = {}, set(), []
     for split in splits:
-        for image in tqdm(images_for(dataset, split), desc=f"Scan {split}", mininterval=10):
+        for image in tqdm(
+            images_for(dataset, split), desc=f"Scan {split}", mininterval=10
+        ):
             raw, counts = validate_label(label_for(image), dataset)
-            if not set(targets).intersection(counts):
-                continue
             key = split, image.stem
             fileinfo = stamp(image)
             identity = fileinfo[:2]
-            if blocked and identity in blocked:
-                continue
-            if identity in seen:
-                if reference:
-                    continue
-                if seen[identity] != split:
-                    raise ValueError(f"Input hardlink shared across splits: {image}")
-            if key in used_names and not reference:
+            if seen.setdefault(identity, split) != split:
+                raise ValueError(f"Input hardlink shared across splits: {image}")
+            if key in used_names:
                 raise ValueError(f"Output name collision: {key}")
-            seen[identity] = split
             used_names.add(key)
             digest = sha(raw)
-            uid = sha(json.dumps([str(image), fileinfo, digest]).encode())
-            cars = [
-                {"line": i, "old": targets[c], "box": box, "id": f"{uid}:{i}"}
-                for i, c, box in rows(raw)
-                if c in targets
-            ]
-            with Image.open(image) as im:
-                width, height = im.size
-            for car in cars:
-                car["short_px"] = min(width * car["box"][2], height * car["box"][3])
+            cars = []
+            if not counts.keys().isdisjoint(CLASSES):
+                uid = sha(json.dumps([str(image), fileinfo, digest]).encode())
+                with Image.open(image) as im:
+                    width, height = im.size
+                cars = [
+                    dict(
+                        line=i,
+                        old=c,
+                        box=box,
+                        id=f"{uid}:{i}",
+                        short_px=min(width * box[2], height * box[3]),
+                    )
+                    for i, c, box in rows(raw)
+                    if c in CLASSES
+                ]
             entries.append(
-                dict(path=str(image), split=split, stamp=fileinfo, sha=digest, cars=cars, uid=uid)
+                dict(
+                    path=str(image), split=split, stamp=fileinfo, sha=digest, cars=cars
+                )
             )
+    if not entries:
+        raise ValueError("Empty source dataset")
     return entries
 
 

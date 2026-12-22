@@ -8,7 +8,6 @@ import torch
 from inventory import HOME
 from models.orient.network import SingleView, rotate, rotary_grid
 from models.orient.predictor import circular
-from decision import summarize
 from models.keypoints.geometry import geometry, read_template
 from models.keypoints.network import peaks
 from models.kitti.predictor import MultiBin
@@ -58,14 +57,6 @@ class ModelChecks(unittest.TestCase):
         self.assertLess(abs((angles[0].item() + 180) % 360 - 180), 0.001)
         self.assertGreater(mass[0].item(), 0.99)
         self.assertLess(mass[1].item(), 0.001)
-        self.assertEqual(
-            summarize(
-                dict(angles=[180, 180, 180], strength=[0.9, 0.02, 0.85]),
-                0,
-                dict(tta_spread=20, boundary=5),
-            )["status"],
-            "diffuse",
-        )
 
     def test_rotary_identity_and_norm(self):
         x = torch.randn(2, 16, 11, 64)

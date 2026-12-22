@@ -9,8 +9,7 @@ from pathlib import Path
 from tqdm import tqdm
 import yaml
 
-from decision import CLASSES
-from inventory import read_original, rewrite, rows, save
+from inventory import CLASSES, read_original, rewrite, rows, save
 from six_fusion import eligible
 from vote_six import VOTERS
 
@@ -116,6 +115,9 @@ def build(records, source, output, stage, names, minimum, predictions, model):
     images = defaultdict(Counter)
     files, nonempty = defaultdict(list), defaultdict(list)
     matrix = Counter()
+    for split in {r["split"] for r in records}:
+        for kind in ("images", "labels"):
+            (stage / kind / split).mkdir(parents=True)
     with (stage / "decisions.csv").open("x", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)
@@ -126,8 +128,6 @@ def build(records, source, output, stage, names, minimum, predictions, model):
             raw = read_original(rec)
             new_image = stage / "images" / split / src.name
             label = stage / "labels" / split / (src.stem + ".txt")
-            new_image.parent.mkdir(exist_ok=True, parents=True)
-            label.parent.mkdir(exist_ok=True, parents=True)
             if src.is_symlink():
                 raise ValueError(f"Need a regular image for hardlinks: {src}")
             os.link(src, new_image)
@@ -150,12 +150,13 @@ def build(records, source, output, stage, names, minimum, predictions, model):
                 counts["support_" + str(votes.count(after))] += 1
                 counts["parts_detected"] += int(n > 0)
                 matrix[f"{c['old']}->{after}"] += 1
-            result = edit(raw, changes, removed)
+            result = edit(raw, changes, removed) if rec["cars"] else raw
             with label.open("xb") as stream:
                 stream.write(result)
             ids = Counter(c for _, c, _ in rows(result))
             counts["other"] += sum(n for c, n in ids.items() if c not in CLASSES)
             counts["images"] += 1
+            counts["car_images"] += int(bool(rec["cars"]))
             counts["empty"] += int(not ids)
             counts["with_small"] += int(bool(removed))
             counts["cars_retained"] += int(bool(changes))

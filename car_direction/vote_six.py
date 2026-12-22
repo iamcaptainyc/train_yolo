@@ -3,14 +3,36 @@
 import numpy as np
 
 from realcar_parts import NAMES
-from part_fusion import angular_features, part_features, folds_for_images, EYE, tune
+
 
 VOTERS = ("cfv", "kitti", "orient", "dinov3", "keypoints", "realcars")
-DIRECTIONS = ("head", "tail", "side")
+EYE = np.eye(3)
 
 
 REAR = ("Trunk", "Back-bumper", "Back-windshield")
 SIDE = ("Front-door", "Back-door", "Front-window", "Back-window", "Rocker-panel")
+
+
+def part_features(records):
+    """Each part contributes its top two confidences, relative size and lateral offset."""
+    result = np.zeros((len(records), len(NAMES), 4))
+    for j, items in enumerate(records):
+        for item in sorted(items, key=lambda v: v[1], reverse=True):
+            idx, conf, area, x, y, w, h = item
+            if (
+                not np.isfinite(item).all()
+                or int(idx) != idx
+                or not 0 <= idx < len(NAMES)
+                or not 0 < conf <= 1
+                or not 0 <= area <= 1
+            ):
+                raise ValueError("Invalid part detection")
+            f = result[j, int(idx)]
+            if f[0] == 0:
+                f[:] = conf, 0.0, np.sqrt(area), conf * abs(2 * x - 1)
+            elif f[1] == 0:
+                f[1] = conf
+    return result
 
 
 def structural_features(parts):
@@ -46,24 +68,42 @@ def direction(name, x, scores):
     return idx
 
 
-def features(raw, cal, parts):
-    """Split inputs by network. CFV nearest views are features of the same single voter."""
-    x = np.asarray([angular_features(r, cal) for r in raw])
-    nearest = [r["cfv_reference"] for r in raw]
+def features(data, zero):
+    """Batch the views. Nearest examples contribute to the CFV ballot only."""
+
+    def angles(name):
+        views = data[name]
+        if name == "orient":
+            views = [v["angles"] for v in views]
+        rad = np.deg2rad(np.abs((np.asarray(views) - zero[name] + 180) % 360 - 180))
+        return np.column_stack(
+            (np.cos(rad).mean(1), np.sin(rad).mean(1), np.ptp(rad, axis=1) / np.pi)
+        )
+
+    nearest = data["cfv_reference"]
     refs = EYE[[n["cls"] - 1 for n in nearest]]
     count = np.asarray([n["count"] / 13 for n in nearest])[:, None]
     sim = np.asarray([n["score"] for n in nearest])[:, None]
-    data = (
-        np.hstack([x[:, 1:4], refs, refs * count, refs * sim]),
-        x[:, 4:7],
-        x[:, 7:11],
-        x[:, 11:16],
-        x[:, 16:19],
-        structural_features(parts),
-    )
-    if not all(np.isfinite(z).all() for z in data):
+    strength = np.mean([v["strength"] for v in data["orient"]], axis=1)
+    dino = data["dinov3"]
+    directions = np.asarray([d["directions"] for d in dino])
+    probs = np.mean([d["probabilities"] for d in dino], axis=1)
+    if not np.all(directions == [0, 45, 90, 135, 180, 135, 90, 45]):
+        raise ValueError("Unexpected DINOv3 direction order")
+    kp = [r["cls"] if r["valid"] else 0 for r in data["keypoints"]]
+    inputs = {
+        "cfv": np.hstack([angles("cfv"), refs, refs * count, refs * sim]),
+        "kitti": angles("kitti"),
+        "orient": np.column_stack((angles("orient"), strength)),
+        "dinov3": np.column_stack(
+            (probs[:, 0], probs[:, 1:4] + probs[:, 7:4:-1], probs[:, 4])
+        ),
+        "keypoints": np.eye(4)[kp, 1:],
+        "realcars": structural_features(data["realcars800"]),
+    }
+    if not all(np.isfinite(z).all() for z in inputs.values()):
         raise ValueError("Non-finite vote features")
-    return dict(zip(VOTERS, data, strict=True))
+    return inputs
 
 
 def select(votes, weights):
@@ -101,33 +141,6 @@ def design(name, values):
     if name == "realcars":
         active = values[:, :3].any(axis=1)
     return active, np.column_stack((np.ones(active.sum()), values[active]))
-
-
-def fit_votes(inputs, truth, images):
-    """Weight each direction by its out-of-fold precision. Test labels are never inputs."""
-    folds = folds_for_images(images)
-    result = {}
-    for name in VOTERS:
-        active, x = design(name, inputs[name])
-        y = np.asarray(truth)[active]
-        if not len(y):
-            raise ValueError(f"No validation examples for {name}")
-        if name == "keypoints":
-            held_out = x[:, 1:]
-            fit = dict(coef=None)
-        else:
-            if set(folds[active]) != set(range(5)):
-                raise ValueError(f"Too few calibration images for {name}")
-            coef, held_out, info = tune(x, EYE[y - 1], folds[active])
-            fit = dict(coef=coef.tolist(), **info)
-        p = direction(name, x, held_out)
-        predicted = [int((p == k).sum()) for k in (1, 2, 3)]
-        correct = [int(((p == k) & (y == k)).sum()) for k in (1, 2, 3)]
-        precision = [
-            c / n if n else float((p == y).mean()) for c, n in zip(correct, predicted)
-        ]
-        result[name] = dict(**fit, counts=predicted, correct=correct, weights=precision)
-    return result
 
 
 def ballots(inputs, fit):

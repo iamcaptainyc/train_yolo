@@ -6,12 +6,13 @@ import csv
 from decimal import Decimal
 from pathlib import Path
 import re
+import os
 
 from PIL import Image
 from tqdm import tqdm
 import yaml
 
-from inventory import read_original
+from inventory import SPLITS, images_for, inspect_source, read_original
 from six_fusion import read_json
 from vote_six import VOTERS
 
@@ -40,25 +41,25 @@ def verify(records, source, output, stage, names, minimum, predictions, model):
         matrix = Counter()
         seen = set()
         linked = set()
-        labels = set()
         limit = Decimal(str(minimum)) - Decimal("0.000000001")
         for rec in tqdm(records, desc="Audit links and labels", mininterval=10):
             src = Path(rec["path"])
             split = rec["split"]
             dest = stage / "images" / split / src.name
             txt = stage / "labels" / split / (src.stem + ".txt")
+            key = (split, src.stem)
             check(
-                dest not in linked and not dest.is_symlink() and dest.samefile(src),
+                key not in linked and not dest.is_symlink() and dest.samefile(src),
                 dest,
             )
             check(
-                txt not in labels and not txt.is_symlink() and txt.stat().st_nlink == 1,
+                txt.is_file() and not txt.is_symlink() and txt.stat().st_nlink == 1,
                 txt,
             )
-            linked.add(dest)
-            labels.add(txt)
-            with Image.open(src) as im:
-                w, h = im.size
+            linked.add(key)
+            if rec["cars"]:
+                with Image.open(src) as im:
+                    w, h = im.size
             raw = read_original(rec)
             expected = []
             ids = Counter()
@@ -176,9 +177,13 @@ def verify(records, source, output, stage, names, minimum, predictions, model):
             payload = b"".join(expected)
             if ids and raw.startswith(codecs.BOM_UTF8):
                 payload = codecs.BOM_UTF8 + payload
-            check(txt.read_bytes() == (payload if ids else b""), txt)
+            if not rec["cars"]:
+                check(txt.read_bytes() == raw, txt)
+            else:
+                check(txt.read_bytes() == (payload if ids else b""), txt)
             stat.update(
                 images=1,
+                car_images=int(bool(rec["cars"])),
                 empty=int(not ids),
                 removed=small,
                 rescored=retained,
@@ -195,10 +200,24 @@ def verify(records, source, output, stage, names, minimum, predictions, model):
             next(reader, None) is None and seen == set(predictions), "extra decisions"
         )
     check(
-        set((stage / "images").rglob("*.*")) == linked
-        and set((stage / "labels").rglob("*.txt")) == labels,
+        sum(len(files) for _, _, files in os.walk(stage / "images")) == len(linked)
+        and sum(
+            name.endswith(".txt")
+            for _, _, files in os.walk(stage / "labels")
+            for name in files
+        )
+        == len(linked),
         "file inventory",
     )
+    # Derive completeness from the source manifests, independently of the car scan.
+    source_data = inspect_source(source)
+    for split in SPLITS:
+        expected_files = [
+            f"./images/{split}/{img.name}" for img in images_for(source_data, split)
+        ]
+        check(
+            paths.get(split, []) == expected_files, f"incomplete source split {split}"
+        )
     for suffix, groups in (("", paths), ("_nonempty", positive)):
         path = stage / f"data{suffix}.yaml"
         info = yaml.safe_load(path.read_text(encoding="utf8"))
@@ -212,6 +231,11 @@ def verify(records, source, output, stage, names, minimum, predictions, model):
             )
         check(info == expected, path)
     check(report["boxes"] == boxes and report["images"] == imgs, "class counts")
-    check(report["old_to_new"] == matrix and report["splits"] == counts, "split counts")
+    check(
+        report["old_to_new"] == matrix
+        and report["splits"].keys() == counts.keys()
+        and all(Counter(report["splits"][k]) == stats for k, stats in counts.items()),
+        "split counts",
+    )
     check(report["totals"] == sum(counts.values(), Counter()), "overall counts")
     return report

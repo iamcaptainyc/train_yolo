@@ -1,4 +1,4 @@
-"""Filter small car boxes and relabel every other car with the evaluated six-model scores."""
+"""Export all images and labels. Only car IDs 1/2/3 are filtered and rescored."""
 
 import argparse
 import json
@@ -33,7 +33,7 @@ def main(args):
     dataset = inspect_source(source)
     records = scan(dataset, SPLITS)
     print(
-        f"Found {len(records)} car images, {sum(len(r['cars']) for r in records)} car boxes",
+        f"Found {len(records)} images, {sum(bool(r['cars']) for r in records)} with cars, {sum(len(r['cars']) for r in records)} car boxes",
         flush=True,
     )
     answers, model = run_six(
@@ -44,11 +44,9 @@ def main(args):
         report = verify(records, source, output, output, *shared)
     else:
         output.parent.mkdir(exist_ok=True, parents=True)
-        with tempfile.TemporaryDirectory(prefix="six-", dir=HOME / "cache") as tmp:
+        with tempfile.TemporaryDirectory(prefix=".six-", dir=output.parent) as tmp:
             stage = Path(tmp) / "publish"
             stage.mkdir()
-            if stage.stat().st_dev != output.parent.stat().st_dev:
-                raise ValueError("Staging directory and output must share a filesystem")
             build(records, source, output, stage, *shared)
             report = verify(records, source, output, stage, *shared)
             write_report(stage, report, dataset["names"])
@@ -63,7 +61,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--source", type=Path, default=DATA / "coco_animals_vehicles_obstacles"
     )
-    parser.add_argument("--output", type=Path, default=DATA / "coco_car_direction_six")
+    parser.add_argument(
+        "--output", type=Path, default=DATA / "coco_car_direction_six_full"
+    )
     parser.add_argument("--min-short-px", type=float, default=16.0)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--batch", type=int, default=32)
@@ -73,5 +73,8 @@ if __name__ == "__main__":
         help="Read existing predictions and output without running models",
     )
     args = parser.parse_args()
-    with FileLock(HOME / "cache/six-export.lock", timeout=0):
+    if args.verify_only:
         main(args)
+    else:
+        with FileLock(HOME / "cache/six-export.lock", timeout=0):
+            main(args)
