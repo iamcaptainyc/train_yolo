@@ -109,3 +109,20 @@ python validation_report.py --external ../yolo_datasets/车头补充12_17
 ```
 
 最后一条在通过独立校验的输出目录生成 `VALIDATION.md`。没有额外测试集时，可省略第二条，后两条去掉 `--external` 参数。双模型模式的 `reports/calibration_pair.json` 与 `cache/` 需要属于同一次数据准备流程。
+
+## 车辆部件对照实验
+
+从 `car_direction` 运行。此命令只评估已标注的车框，不写入任何数据集，不调用发布流程。先准备五模型参考缓存及 `reports/calibration_five.json`。补充集需已有 `check_external.py --mode five` 的缓存。
+
+使用 [RealCars YOLO11s-seg 800](https://huggingface.co/datasets/liokingo/shapenet-cars-textured-renders) 的 `weights_realcars/best_yolo11s_seg_realcars_800.pt`，本地存放到 `weights/parts/`。脚本核对指定权重的 SHA-256，并从同一个原始车框裁图，只缓存部件置信度、掩码面积和几何信息。
+
+```bash
+python parts_eval.py
+# 同时报告已缓存的补充集
+python parts_eval.py --external ../yolo_datasets/车头补充12_17
+```
+
+- `legacy` 复现原五模型评测，用 CFV 首次预测模拟起始标签。测试集真值不参与方向判定。
+- `angular` 是独立的全框对照。在验证集上用三路角度、DINOv3 折叠后的五档方向分数和有效的 Apollo 关键点预测拟合三类得分。关键点缺失时其输入为零。
+- 每种基线固定后，分别加入中网、其余 20 类部件和全部 21 类部件。按验证图片分五折选岭回归强度，拟合方向得分的残差。中网缺失时，仅用中网的对照与基线一致。所有方向得分只用于排序。
+- 结果在 `reports/parts_ab/REPORT.md`，逐框出处、原始行号及各方案判定在 `test.csv` 和可选的 `external.csv`。`summary.json` 保存混淆矩阵与分组统计，`fit.json` 保存本次验证集拟合的系数。报告只衡量给定真实框时的方向分类效果。不同来源的测试集独立统计。
