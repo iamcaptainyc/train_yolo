@@ -15,6 +15,32 @@ from models.kitti.predictor import MultiBin
 
 
 class ModelChecks(unittest.TestCase):
+    def test_kitti_bgr_and_memory_order(self):
+        import cv2
+        from PIL import Image
+        from torchvision import transforms
+        from models.kitti.predictor import Kitti
+
+        model = Kitti.__new__(Kitti)
+        model.device = "cpu"
+        model.mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        model.std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        frame = np.arange(31 * 72 * 3, dtype=np.uint8).reshape(31, 72, 3)
+        bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        fixed = cv2.resize(bgr, (224, 224), interpolation=cv2.INTER_CUBIC)
+        recipe = transforms.Compose(
+            [transforms.ToTensor(), transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])]
+        )
+        expected = recipe(fixed)
+
+        def compare(x):
+            self.assertTrue(x.is_contiguous())
+            torch.testing.assert_close(x, expected.expand(3, -1, -1, -1), rtol=0, atol=0)
+            return x.new_zeros(3)
+
+        model.model = compare
+        self.assertEqual(model.predict([[Image.fromarray(frame)] * 3]), [[0.0, 0.0, 0.0]])
+
     def test_kitti_observation_angle(self):
         model = MultiBin.__new__(MultiBin)
         torch.nn.Module.__init__(model)
@@ -59,9 +85,7 @@ class ModelChecks(unittest.TestCase):
         torch.testing.assert_close(result[0, 0], torch.tensor([4.5 / 16, 9.5 / 16, 1.0]))
         self.assertEqual(list(result.shape), [2, 24, 3])
 
-    @unittest.skipUnless(
-        (HOME / "models/official/pif/constants.py").exists(), "Apollo reference required"
-    )
+    @unittest.skipUnless((HOME / "models/official/pif/constants.py").exists(), "Apollo reference required")
     def test_apollo_landmarks(self):
         t = read_template(HOME / "models/official/pif/constants.py")
         x, y, z = t.T

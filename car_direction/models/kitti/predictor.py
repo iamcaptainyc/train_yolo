@@ -54,8 +54,8 @@ class Kitti:
         state = torch.load(self.path, map_location="cpu", weights_only=True)["model_state_dict"]
         self.model.load_state_dict(state, strict=True)
         self.model.to(self.device).eval()
-        self.mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
-        self.std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
+        self.mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        self.std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 
     @torch.inference_mode()
     def predict(self, batch):
@@ -67,5 +67,6 @@ class Kitti:
                 for im in row
             ]
         )
-        x = torch.from_numpy(arr).to(self.device).permute(0, 3, 1, 2).float().div_(255)
-        return self.model((x - self.mean) / self.std).view(-1, 3).tolist()
+        # Match the reference ToTensor + Normalize before moving contiguous NCHW to the GPU.
+        x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous().float().div_(255)
+        return self.model(((x - self.mean) / self.std).to(self.device)).view(-1, 3).tolist()

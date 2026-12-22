@@ -20,4 +20,9 @@ batch:
   cfv_reference: 64
   kitti: 32
   orient: 14
-  keypoints: 8
+  keypoints: 24
+  dinov3: 24
+five_min_share: 0.70
+five_class_precision: 0.65
+dino_probability: 0.65
+dino_margin: 0.18

@@ -8,6 +8,11 @@ from decision import CLASSES
 
 
 REASONS = {
+    "consensus_3": "三票同向，含稳定角度",
+    "consensus_4": "四票同向，含稳定角度",
+    "consensus_5": "五票一致",
+    "opposite_end_conflict": "车头与车尾直接冲突",
+    "no_stable_angle": "缺少稳定角度支持",
     "pair_consensus": "相似车辆方向与 Orient Anything 一致",
     "pair_conflict": "相似车辆方向与 Orient Anything 冲突",
     "unsteady_orient": "Orient Anything 朝向不稳定或靠近分界",
@@ -68,16 +73,16 @@ def preview(src, car, new, reason, dest):
     with Image.open(src) as im:
         img = im.convert("RGB")
     x, y, w, h = car["box"]
-    l, t, r, b = (
+    left, t, r, b = (
         (x - w / 2) * img.width,
         (y - h / 2) * img.height,
         (x + w / 2) * img.width,
         (y + h / 2) * img.height,
     )
-    dx, dy = (r - l) * 0.15, (b - t) * 0.15
+    dx, dy = (r - left) * 0.15, (b - t) * 0.15
     crop = img.crop(
         (
-            max(0, floor(l - dx)),
+            max(0, floor(left - dx)),
             max(0, floor(t - dy)),
             min(img.width, ceil(r + dx)),
             min(img.height, ceil(b + dy)),
@@ -87,7 +92,7 @@ def preview(src, car, new, reason, dest):
     context.thumbnail((640, 440))
     scale = context.width / img.width
     ImageDraw.Draw(context).rectangle(
-        (l * scale, t * scale, r * scale, b * scale), outline="#ffb93b", width=3
+        (left * scale, t * scale, r * scale, b * scale), outline="#ffb93b", width=3
     )
     s = min(336 / crop.width, 426 / crop.height)
     crop = crop.resize(
@@ -101,7 +106,7 @@ def preview(src, car, new, reason, dest):
         font = ImageFont.truetype("DejaVuSans.ttf", 18)
     except OSError:
         font = ImageFont.load_default()
-    title = f"{CLASSES[car['old']]} -> {CLASSES[new]}   |  {reason}   |  {r - l:.0f} x {b - t:.0f} px  |  line {car['line']}"
+    title = f"{CLASSES[car['old']]} -> {CLASSES[new]}   |  {reason}   |  {r - left:.0f} x {b - t:.0f} px  |  line {car['line']}"
     draw.text((12, 12), title, fill="#f1f5ff", font=font)
     dest.parent.mkdir(exist_ok=True, parents=True)
     page.save(dest, quality=82)

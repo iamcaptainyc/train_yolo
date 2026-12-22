@@ -24,7 +24,7 @@ def run(args):
     cfg = yaml.safe_load(args.config.read_text(encoding="utf8"))
     cfg["mode"] = args.mode
     if args.output is None:
-        suffix = "_pair" if args.mode == "pair" else ""
+        suffix = "" if args.mode == "ensemble" else "_" + args.mode
         args.output = DATA / ("coco_car_direction" + suffix)
     dataset = inspect_source(args.source)
     if args.output.exists() or args.output.is_symlink():
@@ -52,21 +52,26 @@ def run(args):
     if args.prepare:
         return
     from adapters import make
-    import torch, cv2
+    import torch
+    import cv2
 
     cv2.setNumThreads(0)
     torch.set_num_threads(4)
     models = {}
     signatures = {}
 
-    if args.mode == "pair":
+    if args.mode in ("pair", "five"):
         from check_reference import library
         from models.cfv.retrieval import ReferenceCheck
 
         if "train" in (args.ref_split, args.check_split):
-            raise ValueError("The pair check requires a separate reference training split")
+            raise ValueError("This mode requires a separate reference training split")
         anchors = library(args.reference, records + fit + test, args.workers)
         names = ("cfv", "cfv_reference", "orient")
+        if args.mode == "five":
+            from five import CACHES
+
+            names = CACHES
     else:
         names = (*ANGLES, "keypoints")
 
@@ -92,9 +97,14 @@ def run(args):
         return {name: results[key] for name, results in models.items()}
 
     infer(fit + test)
-    calibration = evaluate(fit, lookup, cfg)
-    quality = evaluate(test, lookup, cfg, calibration)
-    details = "calibration_pair.json" if args.mode == "pair" else "calibration.json"
+    score = evaluate
+    if args.mode == "five":
+        from five import evaluate_five
+
+        score = evaluate_five
+    calibration = score(fit, lookup, cfg)
+    quality = score(test, lookup, cfg, calibration)
+    details = "calibration.json" if args.mode == "ensemble" else f"calibration_{args.mode}.json"
     save(
         HOME / "reports" / details,
         dict(
@@ -113,7 +123,7 @@ def run(args):
     accepted = quality["accepted_only"]
     if not accepted["accepted"] or accepted["correct"] / accepted["accepted"] < cfg["min_precision"]:
         raise ValueError(f"Reference precision below configured target. See reports/{details}")
-    if args.mode == "pair" and (
+    if args.mode in ("pair", "five") and (
         accepted["accepted"] < 100
         or accepted["correct"] / accepted["accepted"] < 0.95
         or any(
@@ -121,7 +131,7 @@ def run(args):
             for r in accepted["classes"].values()
         )
     ):
-        raise ValueError("Too few accurate decisions to publish the two-model check")
+        raise ValueError("Too few accurate decisions to publish the selected check")
     infer(records)
     cfg["signatures"] = signatures
     cfg["reference"] = str(args.reference)
@@ -130,7 +140,13 @@ def run(args):
     from verify import verify
 
     audit = verify(args.source, args.output)
-    save(HOME / "reports/independent_audit.json", audit)
+    save(
+        HOME
+        / (
+            "reports/independent_audit_five.json" if args.mode == "five" else "reports/independent_audit.json"
+        ),
+        audit,
+    )
     print("Independent audit", audit["result"], dict(audit["totals"]), flush=True)
 
 
@@ -138,7 +154,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=DATA / "coco_animals_vehicles_obstacles")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--mode", choices=["ensemble", "pair"], default="ensemble")
+    parser.add_argument("--mode", choices=["ensemble", "pair", "five"], default="ensemble")
     parser.add_argument("--config", type=Path, default=HOME / "configs/fusion.yaml")
     parser.add_argument("--reference", type=Path, default=DATA / "merged-car")
     parser.add_argument("--check-split", choices=SPLITS, default="test")

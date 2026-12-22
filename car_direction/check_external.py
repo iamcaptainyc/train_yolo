@@ -1,4 +1,4 @@
-"""Read-only evaluation of a frozen pair on a separate, optionally source-tagged test split."""
+"""Read-only evaluation of a frozen ensemble on a separate, optionally source-tagged test split."""
 
 import argparse
 from collections import defaultdict
@@ -39,7 +39,7 @@ def disjoint(query, blocked):
 def main(args):
     cv2.setNumThreads(0)
     torch.set_num_threads(4)
-    calibrated = json.loads((HOME / "reports/calibration_pair.json").read_text())
+    calibrated = json.loads((HOME / f"reports/calibration_{args.mode}.json").read_text())
     cfg = calibrated["settings"]
     source = json.loads((HOME / "cache/cars.json").read_text())
     fit, test = json.loads((HOME / "cache/reference.json").read_text())
@@ -56,7 +56,12 @@ def main(args):
                 if row.get("split") == "test" and "image" in row and row.get("source_dataset"):
                     origins[row["image"]] = row["source_dataset"]
     scores = {}
-    for name in ("cfv", "cfv_reference", "orient"):
+    names = ("cfv", "cfv_reference", "orient")
+    if args.mode == "five":
+        from five import CACHES
+
+        names = CACHES
+    for name in names:
         obj = (
             ReferenceCheck(args.device, cfg, anchors, 4)
             if name == "cfv_reference"
@@ -64,9 +69,7 @@ def main(args):
         )
         if obj.version != calibrated["models"][name]:
             raise ValueError(f"Inconsistent network {name}")
-        scores[name] = run_model(
-            obj, rows, cfg["batch"][name], 4, HOME / f"cache/external_{name}.sqlite"
-        )
+        scores[name] = run_model(obj, rows, cfg["batch"][name], 4, HOME / f"cache/external_{name}.sqlite")
         del obj
         gc.collect()
         torch.cuda.empty_cache()
@@ -98,10 +101,8 @@ def main(args):
             flush=True,
         )
     save(
-        HOME / "reports/external_pair.json",
-        dict(
-            dataset=str(args.dataset), images=len(rows), excluded=len(examples) - len(rows), groups=out
-        ),
+        HOME / f"reports/external_{args.mode}.json",
+        dict(dataset=str(args.dataset), images=len(rows), excluded=len(examples) - len(rows), groups=out),
     )
 
 
@@ -109,4 +110,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--mode", choices=["pair", "five"], default="pair")
     main(parser.parse_args())

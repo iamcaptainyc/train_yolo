@@ -28,6 +28,24 @@ if __name__ == "__main__":
             read_original(rec)
         out = run_model(m, records, cfg["batch"][name], 4, HOME / "cache" / (name + ".sqlite"))
         cars = [car for rec in records for car in rec["cars"]]
+        if label == "source" and name in ("keypoints", "dinov3"):
+            if name == "dinov3":
+                from five import discrete
+
+                stable = [discrete(out[c["id"]], cfg) for c in cars]
+                selected = [v["cls"] if v["status"] == "ok" else 0 for v in stable]
+            else:
+                selected = [out[c["id"]]["cls"] if out[c["id"]]["valid"] else 0 for c in cars]
+            print("COCO distribution (0 = abstain, no ground truth)", dict(Counter(selected)))
+            continue
+        if name == "dinov3":
+            from five import discrete
+
+            votes = [discrete(out[c["id"]], cfg) for c in cars]
+            truth = [c["old"] for c in cars]
+            print("all", metrics(truth, [v["cls"] for v in votes]))
+            print("stable", metrics(truth, [v["cls"] if v["status"] == "ok" else 0 for v in votes]))
+            continue
         if name == "keypoints":
             print(
                 metrics(
@@ -36,7 +54,11 @@ if __name__ == "__main__":
                 )
             )
             continue
-        for zero in [0] if label == "source" else (0, 90, 180, 270):
+        if label == "source":
+            # These are pseudo labels. Only the calibrated run can compare different angle conventions.
+            print("COCO predictions cached", len(out), "Use run.py for aligned votes and review statistics")
+            continue
+        for zero in (0, 90, 180, 270):
             stats = [summarize(out[c["id"]], zero, cfg) for c in cars]
             report = metrics([c["old"] for c in cars], [s["cls"] for s in stats])
             print(
@@ -50,6 +72,7 @@ if __name__ == "__main__":
             )
             if name == "cfv" and zero == 0:
                 print(
-                    "raw agreement", sum(classify(folded(out[c["id"]][0], 0)) == c["old"] for c in cars)
+                    "raw agreement",
+                    sum(classify(folded(out[c["id"]][0], 0)) == c["old"] for c in cars),
                 )
                 save(HOME / f"reports/{label}_{name}.json", report)

@@ -19,9 +19,7 @@ def assert_labels(before, after, updates):
         return raw.removeprefix(b"\xef\xbb\xbf").splitlines(keepends=True)
 
     left, right = records(before), records(after)
-    if len(left) != len(right) or before.startswith(b"\xef\xbb\xbf") != after.startswith(
-        b"\xef\xbb\xbf"
-    ):
+    if len(left) != len(right) or before.startswith(b"\xef\xbb\xbf") != after.startswith(b"\xef\xbb\xbf"):
         raise ValueError("Unexpected label file structure change")
     for no, (src, dst) in enumerate(zip(left, right), 1):
         if no not in updates:
@@ -43,6 +41,7 @@ def assert_labels(before, after, updates):
 def publish(records, dataset, output, get, calibrated, cfg, quality):
     names = dataset["names"]
     angled = angle_models(cfg)
+    five = cfg.get("mode") == "five"
     pair = cfg.get("mode") == "pair"
     output = output.resolve()
     if output.exists() or output.is_symlink():
@@ -54,9 +53,7 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
     if not stage.exists():
         stage.mkdir()
         (stage / ".building").write_text(str(output), encoding="utf8")
-    if not (stage / ".building").is_file() or (stage / ".building").read_text(encoding="utf8") != str(
-        output
-    ):
+    if not (stage / ".building").is_file() or (stage / ".building").read_text(encoding="utf8") != str(output):
         raise ValueError("Unrecognized staging area")
     if stage.stat().st_dev != output.parent.stat().st_dev:
         raise ValueError("Staging, source and final output must share one filesystem")
@@ -83,6 +80,7 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
                 "short_px",
                 "keypoint_class",
                 "keypoint_valid",
+                *(["dinov3_class", "dinov3_score", "model_votes"] if five else []),
                 "model_evidence",
             ]
         )
@@ -108,9 +106,21 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
                 trusted &= ok
                 matrix[old, final] += 1
                 reasons[reason] += 1
+                if five:
+                    distinct = {v["cls"] for v in votes.values() if v["status"] == "ok"}
+                    valid = sum(v["status"] == "ok" for v in votes.values())
+                    if valid < 2:
+                        status = "not_comparable"
+                    else:
+                        status = "different" if len(distinct) > 1 else "same"
+                    stats[split][status] += 1
+                    raw_angles = (votes["cfv"]["raw_cls"], votes["kitti"]["cls"], votes["orient"]["cls"])
+                    stats[split]["three_angles_same"] += int(len(set(raw_angles)) == 1)
                 for model, v in votes.items():
-                    model_counts[model][v["cls"]] += 1
-                if len({v["cls"] for v in votes.values()}) == 1:
+                    model_counts[model][v["cls"] if not five or v["status"] == "ok" else 0] += 1
+                if len({v["cls"] for v in votes.values()}) == 1 and (
+                    not five or all(v["status"] == "ok" for v in votes.values())
+                ):
                     stats[split]["agreement"] += 1
                 stats[split]["cars"] += 1
                 stats[split]["accepted"] += int(ok)
@@ -128,9 +138,18 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
                         int(ok),
                         reason,
                         *(votes[m]["angle"] for m in angled),
-                        round(car["short_px"], 3),
+                        car["short_px"] if five else round(car["short_px"], 3),
                         kp["cls"],
                         "" if pair else int(kp["valid"]),
+                        *(
+                            [
+                                votes["dinov3"]["cls"],
+                                votes["dinov3"]["score"],
+                                json.dumps(votes, separators=(",", ":"), allow_nan=False),
+                            ]
+                            if five
+                            else []
+                        ),
                         json.dumps(evidence, separators=(",", ":"), allow_nan=False),
                     ]
                 )
@@ -177,9 +196,7 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
             data[split] = file.name
             links = manifests[split + suffix]
             file.write_text("".join(links), encoding="utf8")
-            if file.read_text(encoding="utf8").splitlines(True) != links or len(links) != len(
-                set(links)
-            ):
+            if file.read_text(encoding="utf8").splitlines(True) != links or len(links) != len(set(links)):
                 raise ValueError(f"Manifest mismatch: {file}")
         (stage / ("data" + suffix + ".yaml")).write_text(
             yaml.safe_dump(data, sort_keys=False), encoding="utf8"
@@ -205,10 +222,14 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
         (
             "双模型复核。CFV 特征匹配与 Orient Anything V2 分别判断，CFV 原始角度只作对照。"
             if pair
+            else "五模型逐框复核。CFV 特征匹配、KITTI、Orient Anything V2、DINOv3 与 Apollo-24 各计一票。至少三票同向且有稳定角度支持才采纳。车头车尾直接冲突或关键点反对时保留原标注。"
+            if five
             else "三个角度模型交叉复核，关键点仅在参考集验证达标后参与。"
         ),
         "",
-        "| 划分 | 完整图片 | 全图可信 | 轿车框 | 改动 | 未确定 | 原始角度同类 |",
+        "| 划分 | 完整图片 | 全图可信 | 轿车框 | 改动 | 未确定 | "
+        + ("五票一致" if five else "原始角度同类")
+        + " |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for split in splits + ["合计"]:
@@ -224,9 +245,25 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
         "| 原方向 | 车头 | 车尾 | 车侧 |",
         "|---|---:|---:|---:|",
     ]
-    lines += [
-        f"| {name} | {matrix[i, 1]} | {matrix[i, 2]} | {matrix[i, 3]} |" for i, name in CLASSES.items()
-    ]
+    lines += [f"| {name} | {matrix[i, 1]} | {matrix[i, 2]} | {matrix[i, 3]} |" for i, name in CLASSES.items()]
+    if five:
+        total = totals["cars"]
+        comparable = totals["same"] + totals["different"]
+        lines += [
+            "",
+            "## 覆盖与分歧",
+            "",
+            f"采纳 {totals['accepted']:,} 个框（{totals['accepted'] / total:.2%}），其中 {totals['accepted'] - totals['changed']:,} 个与原类别一致。"
+            f"整图通过 {totals['trusted_images']:,} 张（{totals['trusted_images'] / totals['images']:.2%}）。",
+            "",
+            f"CFV 原始回归、KITTI 和 Orient 的对齐角度在门槛筛选前有 {totals['three_angles_same']:,} 个同类"
+            f"（{totals['three_angles_same'] / total:.2%}），其余 {total - totals['three_angles_same']:,} 个有分歧。"
+            "正式投票只使用 CFV 的参考匹配结果。",
+            "",
+            f"五模型中有 {comparable:,} 个框获得至少两张有效票，其中 {totals['same']:,} 个所有有效票同向，"
+            f"{totals['different']:,} 个有分歧。另有 {totals['not_comparable']:,} 个框不足两票。"
+            "有效票同向还需满足最少三票、角度和框大小条件。",
+        ]
     lines.extend(reason_rows(reasons, cfg))
     lines += ["", "## 模型预测分布", "", "| 模型 | 车头 | 车尾 | 车侧 |", "|---|---:|---:|---:|"]
     lines += [f"| {m} | {row[1]} | {row[2]} | {row[3]} |" for m, row in model_counts.items()]
@@ -242,6 +279,18 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
     for m, row in quality.items():
         acc = f"{row['correct'] / row['accepted']:.2%}" if row["accepted"] else "—"
         lines.append(f"| {m} | {row['accepted']} | {row['total']} | {acc} | {row['flipped']} |")
+    if five:
+        lines += [
+            "",
+            "模型预测分布仅统计达到投票门槛的框。每个模型都处理了全部轿车框，原始输出和弃权原因见 decisions.csv。",
+            "",
+            "### 各模型参与情况",
+            "",
+            "| 模型 | 参与投票 | 弃权 |",
+            "|---|---:|---:|",
+        ]
+        for m, counts in model_counts.items():
+            lines.append(f"| {m} | {sum(counts.values()) - counts[0]} | {counts[0]} |")
     lines.extend(validation_rows(quality))
     lines += [
         "",
@@ -256,6 +305,20 @@ def publish(records, dataset, output, get, calibrated, cfg, quality):
         f"| {i} | {name} | {image_counts[i]} | {by_class[i]} | {trusted_counts[i]} | {trusted_boxes[i]} |"
         for i, name in names.items()
     ]
+    if five:
+        lines += [
+            "",
+            "## 可信图片中的轿车方向",
+            "",
+            "| 划分 | 车头框 | 车尾框 | 车侧框 |",
+            "|---|---:|---:|---:|",
+        ]
+        for split in splits:
+            row = trusted_split_boxes[split]
+            lines.append(f"| {split} | {row[1]} | {row[2]} | {row[3]} |")
+        for split in splits:
+            if not all(trusted_split_boxes[split][i] for i in CLASSES):
+                lines.extend(["", f"提示，{split} 的可信清单有方向类别缺失，不适合单独评估三类。"])
     lines += ["", "逐框证据见 decisions.csv，示例见 preview/。"]
     (stage / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf8")
     save(

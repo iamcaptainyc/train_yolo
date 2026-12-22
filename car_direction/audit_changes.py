@@ -20,9 +20,7 @@ def cached(rows, cal, external):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             results[name] = {
                 i: json.loads(payload)
-                for i, payload in db.execute(
-                    "SELECT id,payload FROM predictions WHERE version=?", (version,)
-                )
+                for i, payload in db.execute("SELECT id,payload FROM predictions WHERE version=?", (version,))
                 if i in ids
             }
     return results
@@ -84,7 +82,7 @@ def compare(rows, cal, external):
 
 
 def main(args):
-    cal = json.loads((HOME / "reports/calibration_pair.json").read_text())
+    cal = json.loads((HOME / f"reports/calibration_{args.mode}.json").read_text())
     fit, test = json.loads((HOME / "cache/reference.json").read_text())
     report = {"calibration": compare(fit, cal, False), "held_out": compare(test, cal, False)}
     if args.external:
@@ -92,10 +90,11 @@ def main(args):
         report["external"] = compare(records, cal, True)
     for k, r in report.items():
         print(k, r["before"]["correct"], r["after"]["correct"], r["before"]["total"], dict(r["counts"]))
-    save(HOME / "reports/changes_pair.json", report)
+    save(HOME / f"reports/changes_{args.mode}.json", report)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--external", type=Path)
+    p.add_argument("--mode", choices=["pair", "five"], default="pair")
     main(p.parse_args())

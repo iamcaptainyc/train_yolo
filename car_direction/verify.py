@@ -32,15 +32,48 @@ def verify(source, output):
         check(info["names"] == data["names"] and info["nc"] == 46, "Class table mismatch")
         check(Path(info["path"]).resolve() == output.resolve(), "Wrong output path")
     report = json.loads((output / "report.json").read_text(encoding="utf8"))
+    five = report["settings"]["mode"] == "five"
+    if five:
+        from five import MODELS, fuse_five
+
+        evidence_counts = {m: Counter() for m in MODELS}
+        reasons = Counter()
     decisions = {}
     with (output / "decisions.csv").open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
             key = row["split"], row["image"], int(row["line"])
             check(key not in decisions, f"Duplicate decision {key}")
             decisions[key] = int(row["old"]), int(row["new"]), int(row["trusted"])
+            if five:
+                old, new, ok = decisions[key]
+                expected, accepted, reason, votes = fuse_five(
+                    old,
+                    json.loads(row["model_evidence"]),
+                    report["calibration"],
+                    report["settings"],
+                    float(row["short_px"]),
+                )
+                check(
+                    (new, ok, row["reason"]) == (expected, int(accepted), reason), f"Decision mismatch {key}"
+                )
+                check(votes == json.loads(row["model_votes"]), f"Votes mismatch {key}")
+                check(
+                    (int(row["dinov3_class"]), float(row["dinov3_score"]))
+                    == (votes["dinov3"]["cls"], votes["dinov3"]["score"]),
+                    f"DINOv3 mismatch {key}",
+                )
+                for name, vote in votes.items():
+                    cid = vote["cls"] if vote["status"] == "ok" else 0
+                    evidence_counts[name][str(cid)] += 1
+                reasons[reason] += 1
+    if five:
+        check(evidence_counts == report["models"], "Inconsistent model counts")
+        check(reasons == report["reasons"], "Inconsistent vote reasons")
     classes, images, changes = Counter(), Counter(), Counter()
     counters = {}
     expected_images, expected_labels = set(), set()
+    linked_inodes = {}
+    link_example = {}
     safe_images, safe_counts = Counter(), Counter()
     for split in SPLITS:
         totals, all_files, safe_files = Counter(), set(), set()
@@ -59,7 +92,23 @@ def verify(source, output):
                 continue
             link = output / "images" / split / image.name
             dest = output / "labels" / split / (image.stem + ".txt")
-            check(not link.is_symlink() and link.samefile(image), f"Wrong image {link}")
+            dst_stat = link.stat()
+            src_stat = image.stat()
+            check(
+                not link.is_symlink()
+                and dst_stat.st_nlink >= 2
+                and (dst_stat.st_dev, dst_stat.st_ino) == (src_stat.st_dev, src_stat.st_ino),
+                f"Wrong image {link}",
+            )
+            linked_inodes[(src_stat.st_dev, src_stat.st_ino)] = src_stat.st_size
+            if not link_example:
+                link_example = dict(
+                    source=str(image),
+                    target=str(link),
+                    device=src_stat.st_dev,
+                    inode=src_stat.st_ino,
+                    links=src_stat.st_nlink,
+                )
             check(not dest.is_symlink() and dest.stat().st_nlink == 1, f"Linked label {dest}")
             check(link not in expected_images and dest not in expected_labels, f"Collision {link}")
             expected_images.add(link)
@@ -130,6 +179,14 @@ def verify(source, output):
         output=str(output),
         splits=counters,
         totals=sum(counters.values(), Counter()),
+        shared_image_bytes=sum(linked_inodes.values()),
+        unique_image_inodes=len(linked_inodes),
+        sample_hardlink=link_example,
+        image_hardlinks_checked=len(expected_images),
+        independent_labels_checked=len(expected_labels),
+        unchanged_non_car_rows=sum(row["other"] for row in counters.values()),
+        unchanged_car_coordinates=sum(row["cars"] for row in counters.values()),
+        five_model_rows_replayed=sum(reasons.values()) if five else 0,
         transitions=changes,
         result="PASS",
     )
@@ -142,5 +199,9 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=root / "coco_car_direction")
     args = parser.parse_args()
     result = verify(args.source, args.output)
-    save(HOME / "reports/independent_audit.json", result)
+    mode = json.loads((args.output / "report.json").read_text())["settings"]["mode"]
+    save(
+        HOME / "reports" / ("independent_audit_five.json" if mode == "five" else "independent_audit.json"),
+        result,
+    )
     print(result, flush=True)

@@ -43,11 +43,20 @@ def summarize(raw, zero, cfg):
         status = "unstable"
     elif margin <= cfg["boundary"]:
         status = "boundary"
-    return {"angle": round(mid, 3), "cls": classify(mid), "spread": round(spread, 3), "status": status}
+    return {
+        "angle": round(mid, 3),
+        "cls": classify(mid),
+        "spread": round(spread, 3),
+        "status": status,
+    }
 
 
 def fuse(original, raw, calibration, cfg, short_px=None):
     """Return output ID, eligibility, reason and the evidence used. Never average opposing angles."""
+    if cfg.get("mode") == "five":
+        from five import fuse_five
+
+        return fuse_five(original, raw, calibration, cfg, short_px)
     if original not in CLASSES:
         raise ValueError("Only car rows can enter fusion")
     votes = {}

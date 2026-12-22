@@ -1,5 +1,6 @@
 """Extract Apollo-24 CIF inference with no use of arbitrary checkpoint Python code."""
 
+import hashlib
 import math
 
 import torch
@@ -7,16 +8,33 @@ from torch import nn
 import torch.nn.functional as F
 
 
+class UnusedArray:
+    """Discard old NumPy metadata without invoking NumPy constructors or array rebuilds."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __setstate__(self, state):
+        pass
+
+
 def read_network(path):
-    # The published OpenPifPaf snapshot contains a serialized object graph, not just weights.
-    # Remap legacy module names to inert Python records. Only known operators are rebuilt.
+    # Rebuild only tensors. Legacy module records are inert, the operators below are explicit.
+    with open(path, "rb") as file:
+        if (
+            hashlib.file_digest(file, "sha256").hexdigest()
+            != "8b1f211ca2dd01d86138cb885c2e63f742bc8cb066216ba65c92bf28da2b37f2"
+        ):
+            raise ValueError("Unexpected Apollo-24 checkpoint digest")
     mapping = []
     for identifier in torch.serialization.get_unsafe_globals_in_checkpoint(path):
+        if identifier in {"numpy.core.multiarray._reconstruct", "numpy.ndarray", "numpy.dtype"}:
+            mapping.append((UnusedArray, identifier))
+            continue
         if not identifier.startswith(("torch.nn.modules.", "openpifpaf.", "torchvision.models.")):
             raise ValueError(f"Unexpected name in Apollo snapshot: {identifier}")
         name = identifier.rsplit(".", 1)[-1]
-        inert = type(name, (), {})
-        mapping.append((inert, identifier))
+        mapping.append((type(name, (), {}), identifier))
     with torch.serialization.safe_globals(mapping):
         saved = torch.load(path, map_location="cpu", weights_only=True)
     return saved["model"]
@@ -68,9 +86,7 @@ def layer(obj):
             affine=obj.affine,
             track_running_stats=obj.track_running_stats,
         )
-        bn.load_state_dict(
-            {k: v for k, v in {**obj._parameters, **obj._buffers}.items() if v is not None}
-        )
+        bn.load_state_dict({k: v for k, v in {**obj._parameters, **obj._buffers}.items() if v is not None})
         return bn
     if typ == "ReLU":
         return nn.ReLU()
