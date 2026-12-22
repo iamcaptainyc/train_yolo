@@ -1,0 +1,10 @@
+/raw/
+/logs/
+/reports/
+/resources/
+/runs/
+/source_labels/
+/tmp/
+/weights/
+/work/*
+!/work/run_ready18.sh
