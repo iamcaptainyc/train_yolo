@@ -126,3 +126,18 @@ python parts_eval.py --external ../yolo_datasets/车头补充12_17
 - `angular` 是独立的全框对照。在验证集上用三路角度、DINOv3 折叠后的五档方向分数和有效的 Apollo 关键点预测拟合三类得分。关键点缺失时其输入为零。
 - 每种基线固定后，分别加入中网、其余 20 类部件和全部 21 类部件。按验证图片分五折选岭回归强度，拟合方向得分的残差。中网缺失时，仅用中网的对照与基线一致。所有方向得分只用于排序。
 - 结果在 `reports/parts_ab/REPORT.md`，逐框出处、原始行号及各方案判定在 `test.csv` 和可选的 `external.csv`。`summary.json` 保存混淆矩阵与分组统计，`fit.json` 保存本次验证集拟合的系数。报告只衡量给定真实框时的方向分类效果。不同来源的测试集独立统计。
+
+## COCO 轿车小框过滤与六模型加权投票
+
+在 `car_direction` 内使用前面已经生成的五模型预测缓存、`reports/calibration_five.json` 和部件对照实验缓存。使用同一份来源和验证集。部件模型只补算入选框缺失的结果，不自动下载。在新目录导出，原图硬链接，标签独立写入。
+
+```bash
+python relabel_six.py --source ../yolo_datasets/coco_animals_vehicles_obstacles \
+  --output ../yolo_datasets/coco_car_direction_six --min-short-px 16
+python relabel_six.py --verify-only --output ../yolo_datasets/coco_car_direction_six
+```
+
+- 只输出原先含编号 1、2、3 的轿车图片，保留原划分。按原图上的框宽和高取较短边，删除小于阈值的轿车标签行。保留 16 像素边界，消除 YOLO 小数序列化带来的十亿分之一像素误差。其他类别行和保留框坐标必须逐字节一致。
+- CFV、KITTI、Orient Anything、DINOv3 各自从本模型角度或方向特征独立投一票。CFV 同一主干的相似车特征只在该路使用。Apollo-24 依关键点几何判向。RealCars 检出中网必投车头，未检出就不投车头。其余部件组合由验证集校准，车尾需后备箱、后保险杠或后窗证据，车侧需侧面结构或前后轮。前后灯不参与 RealCars 方向投票。关键点和部件缺少证据时记中性票。
+- 按验证图片分五折，按模型及所投类别统计准确票数占比作为权重。每个框都重新判向，旧 ID 仅作对照。单路权重不超过其他有效票合计，最终方向至少两路支持。先比权重和，同分再比支持数，仍相同按类别 ID 排序。
+- `data.yaml` 列出所有入选图片，`data_nonempty.yaml` 排除删框后空标签的图片，两者共享图片和标签。`REPORT.md` 和 `report.json` 汇总统计，`decisions.csv` 记录每个车框的去留、分数、逐路票与权重。票值 0 为中性，空值为小框未参与。删除小框只改标注，图中仍有小车像素。

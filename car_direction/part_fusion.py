@@ -16,6 +16,11 @@ def direction_features(raw, cal, short):
     """Return the unmodified published audit result and a full-coverage feature vector."""
     prior = classify(folded(raw["cfv"][0], 0))
     legacy = fuse_five(prior, raw, cal["fit"], cal["settings"], short)[0]
+    return legacy, angular_features(raw, cal)
+
+
+def angular_features(raw, cal):
+    """The deployed model has no prior label or nearest-neighbor fallback."""
     feats = [1.0]
     for model in ("cfv", "kitti", "orient"):
         views = raw[model] if model != "orient" else raw[model]["angles"]
@@ -28,7 +33,7 @@ def direction_features(raw, cal, short):
     feats.extend(probs[directions == a].sum() for a in range(0, 181, 45))
     kp = raw["keypoints"]
     feats.extend(EYE[kp["cls"] - 1] if kp["valid"] else np.zeros(3))
-    return legacy, feats
+    return feats
 
 
 def part_features(records):
